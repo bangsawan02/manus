@@ -13,14 +13,11 @@ dan ikut persisten selama folder workspace dipertahankan.
 ```
 opencweb/
 ├── server.ts               ← GATEWAY: spawn OpenCode + proxy + rute custom
-│                               (+ XFCE/KasmVNC di /xfce, Xray VLESS di /xray)
-├── xfce-start.sh           ← dijalankan DI DALAM proot untuk start KasmVNC+XFCE
-├── xfce/                   ← kasmvnc.yaml, xstartup, helpers.rc (masuk rootfs)
+│                               (+ Xray VLESS di /xray)
 ├── scripts/copy-opencode-db.mjs  ← refresh snapshot DB dari OpenCode yang jalan
 ├── Dockerfile              ← build production (multi-stage, dist/server.js);
-│                             menginstall XFCE+KasmVNC+Firefox-ESR ke proot Debian
-│                             dan Xray-core ke image
-├── proot-start.sh          ← shell Debian 12 proot (opsional, manual)
+│                             menyertakan Xray-core dan Proot (tanpa GUI)
+├── xray-proot.sh           ← menjalankan Xray lewat Proot tanpa hak root host
 ├── package.json / package-lock.json
 ├── tsconfig.json
 ├── requirements.md
@@ -28,7 +25,6 @@ opencweb/
 └── data/                   ← TIDAK masuk git/image (lihat .gitignore/.dockerignore)
     ├── opencode/opencode.db   ← DB OpenCode (sesi, pesan, katalog model)
     ├── config/opencode/       ← konfigurasi OpenCode
-    ├── xfce-password.txt      ← password KasmVNC (digenerate bila XFCE_PASSWORD kosong)
     └── xray/                  ← uuid + config.json Xray (0600)
 ```
 
@@ -37,7 +33,6 @@ Arsitektur runtime:
 ```
 Browser ──► server.ts gateway (:3000)
               │ rute custom cocok? → handler di server.ts
-              │ /xfce/*            → KasmVNC (127.0.0.1:6901, di proot Debian)
               │ WS /xray           → Xray VLESS (127.0.0.1:10000)
               │ tidak cocok        → proxy HTTP+WebSocket
               ▼
@@ -76,15 +71,12 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `OPENCODE_DATA_HOME` | `<project>/data` | Rumah DB: `<ini>/opencode/opencode.db` |
 | `OPENCODE_CONFIG_HOME` | `<data>/config` | Rumah config OpenCode |
 | `NODE_ENV` | — | `production` mengunci password fallback |
-| `XFCE_ENABLED` | `false` (Docker: `true`) | Spawn KasmVNC+XFCE di proot |
-| `FREEROOT_ROOTFS` | `/opt/freeroot/rootfs` | Rootfs Debian proot |
-| `KASMVNC_PORT` | `6901` | Port internal KasmVNC (loopback) |
-| `XFCE_PASSWORD` | *(generate)* | Password KasmVNC user `kasm` |
-| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS-WS |
+| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS-WS melalui Proot di Docker |
 | `XRAY_PORT` / `XRAY_WS_PATH` | `10000` / `/xray` | Listen internal + path WS Xray |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
 | `PUBLIC_HOST` | — | Host publik untuk share-link NekoBox |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
+| `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
 
 ## Menjalankan dengan Docker
 
@@ -115,8 +107,8 @@ bash scripts/test-docker.sh
 ```
 
 Script itu me-build image, menjalankan container, lalu smoke-test
-`/readyz`, `/api/xray/status`, share-link Xray, dan `/xfce/`. UI bisa dibuka
-dari tab **Ports** Codespace (port 3000); desktop di `<url>/xfce`.
+`/readyz`, `/healthz`, `/api/xray/status`, dan share-link Xray. UI bisa dibuka
+dari tab **Ports** Codespace (port 3000).
 Stop/delete Codespace setelah selesai supaya tidak boros menit.
 Catatan: sandbox agent pada umumnya tidak bisa menjalankan daemon Docker,
 sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
@@ -124,7 +116,7 @@ sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
 ## Test build Dockerfile di GitHub Actions
 
 Workflow `.github/workflows/docker-build.yml` tersedia: build image lalu
-smoke-test container (`/readyz`, `/api/xray/status`, share-link, `/xfce/`).
+smoke-test container (`/readyz`, `/api/xray/status`, dan share-link).
 Push folder project ini ke repo GitHub (folder `data/`, `node_modules/`,
 dan `dist/` sudah di-ignore), lalu buka tab **Actions → Docker build test →
 Run workflow**. Cara ini yang benar-benar menjalankan Docker asli, karena
@@ -143,11 +135,10 @@ Rute bawaan di `server.ts`:
 | GET | `/api/routes` | Daftar semua rute custom |
 | GET | `/api/db/status` | Ukuran DB + jumlah sesi/proyek/pesan |
 | GET | `/api/xray/status` | Status Xray (tanpa UUID) |
+| GET | `/xray` | URL VLESS sebagai teks — **wajib Basic Auth** |
 | GET | `/api/xray/share` | Share-link VLESS NekoBox — **wajib Basic Auth** |
 | POST | `/api/echo` | Contoh POST: memantulkan body JSON (contoh pola) |
-| GET | `/xfce` → `/xfce/` | Desktop XFCE/KasmVNC (proxy + strip prefix) |
 | WS | `/xray` | WebSocket VLESS Xray (path dipertahankan) |
-| WS | `/websockify`, `/xfce/websockify` | WebSocket desktop KasmVNC |
 | * | *(sisanya)* | Diteruskan ke OpenCode upstream (termasuk WebSocket) |
 
 ### Menambah rute baru
@@ -178,39 +169,26 @@ registerRoute("GET", "/api/contoh/:id", (_req, res, params, query) => {
   Tabel credential/akun provider tidak tersalin sebagai secret terpisah;
   sambungkan provider dari UI OpenCode seperti biasa.
 
-## Desktop XFCE di `/xfce`
-
-Rootfs proot-nya **Debian 12** (bukan Ubuntu). Saat image di-build, Dockerfile
-membuat rootfs itu dengan `debootstrap`, lalu menginstall lewat proot:
-`xfce4`, `firefox-esr`, dan KasmVNC (`.deb` resmi Bookworm, SHA-256 dipatok).
-Saat gateway jalan dengan `XFCE_ENABLED=true`, KasmVNC+XFCE di-spawn sebagai
-user `kasm` di dalam proot dan hanya listen di loopback; gateway
-mengeksposnya di rute **`/xfce`** (prefix di-strip sebelum diproxy).
-
-- Buka `<host-publik-mu>/xfce` → login KasmVNC user **`kasm`**.
-- Password: dari env `XFCE_PASSWORD`, atau digenerate gateway saat pertama
-  start dan disimpan di `data/xfce-password.txt` (0600) — baca nilainya
-  lewat Shell OpenCode / file manager workspace.
-- Browser default di desktop adalah **Firefox ESR** (sudah di-set di
-  `helpers.rc` + shortcut di Desktop).
-- WebSocket desktop memakai path `/websockify` di root origin; gateway
-  sudah merutekannya ke KasmVNC khusus untuk path itu.
-
 ## Xray VLESS di `/xray` (NekoBox)
 
 Dockerfile menginstall Xray-core `v26.12.22` (SHA-256 dipatok) ke
 `/usr/local/bin/xray`. Dengan `XRAY_ENABLED=true` gateway men-spawn Xray
 dengan inbound VLESS WebSocket yang hanya listen internal
 (`127.0.0.1:10000`, path `/xray`); publik menjangkaunya lewat **rute
-`/xray`** di gateway ini (upgrade WebSocket diteruskan apa adanya).
+`/xray`** di gateway ini. HTTP GET `/xray` menampilkan URL `vless://` sebagai
+teks dan mewajibkan Basic Auth karena URL memuat UUID. WebSocket upgrade pada
+path yang sama tetap diteruskan ke Xray.
 
 1. Set host publikmu, mis. di `.env`: `PUBLIC_HOST=example.com`
    (port TLS mengikuti `XRAY_PUBLIC_PORT` default 443 dan
    `XRAY_PUBLIC_TLS=true`).
-2. Ambil share-link (mengandung UUID rahasia, wajib auth):
+2. Tampilkan/copy URL VLESS (mengandung UUID rahasia, wajib auth):
    ```bash
-   curl -u opencode:'<OPENCODE_PASSWORD>' https://example.com/api/xray/share
+   curl -u opencode:'<XRAY_PAGE_PASSWORD>' https://example.com/xray
    ```
+   Atur `XRAY_PAGE_PASSWORD` di environment/secret Google Cloud; jika kosong,
+   gate memakai `OPENCODE_PASSWORD`. Endpoint JSON `GET /api/xray/share` tetap
+   memakai `OPENCODE_PASSWORD`.
 3. Di **NekoBox**: tambah profil → impor dari clipboard/link di atas.
    Isi manualnya: protokol VLESS, server = `PUBLIC_HOST`, port = 443,
    UUID dari link, encryption `none`, transport `ws`, path `/xray`,
@@ -224,11 +202,12 @@ Catatan: Xray v26 memberi warning bahwa transpor WebSocket mulai
 deprecated (disarankan migrasi XHTTP) — untuk versi terpaut ini VLESS-WS
 tetap bekerja dan sudah terverifikasi.
 
-## Proot opsional
+## Proot dan non-root container
 
-Di image Docker ada `proot-start` untuk membuka shell Debian 12 userland
-dengan `/workspace` terbagi. Ini **bukan root host** — `-0` hanya emulasi root
-di dalam rootfs proot, tetap dibatasi kontainer.
+Container tetap berjalan sebagai user `node` non-root. Di Docker, Xray
+dijalankan melalui `proot -0`; ini hanya emulasi root di proses userland,
+bukan hak root host/container. Rootfs Debian terpisah tidak dibuat. KasmVNC,
+XFCE, dan Firefox tidak disertakan.
 
 ## Keamanan
 
@@ -243,4 +222,4 @@ di dalam rootfs proot, tetap dibatasi kontainer.
 
 - [Repositori OpenCode](https://github.com/anomalyco/opencode)
 - [Dokumentasi server web OpenCode](https://opencode.ai/docs/cli/web/)
-- [KasmVNC](https://github.com/kasmtech/KasmVNC/releases) · [Xray-core](https://github.com/XTLS/Xray-core/releases)
+- [Xray-core](https://github.com/XTLS/Xray-core/releases)

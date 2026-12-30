@@ -17,23 +17,8 @@ Urutan penanganan:
 
 Rute bawaan: `/readyz` (readiness via cek internal `/api/info` memakai
 kredensial server), `/healthz`, `/api/gateway/info`, `/api/routes`,
-`/api/db/status`, `POST /api/echo` (contoh pola POST), plus dua integrasi
-proses samping di bawah ini.
-
-### Desktop XFCE di `/xfce` (KasmVNC dalam proot Debian)
-
-Bila `XFCE_ENABLED=true`, gateway men-spawn KasmVNC **di dalam rootfs Debian
-proot** (`xfce-start.sh`, user `kasm` 1000:1000 via `--change-id`), mendengarkan
-hanya di loopback (`127.0.0.1:KASMVNC_PORT`, default 6901, HTTP). Request
-`/xfce/*` di-strip prefix-nya lalu diproxy ke sana — aset web KasmVNC
-relatif (`./assets/...`) jadi bekerja di subpath. Satu pengecualian: UI
-KasmVNC selalu membuka WebSocket ke `/websockify` di root origin, jadi
-upgrade ke path persis itu juga dirutekan ke KasmVNC oleh gateway. Login
-desktop memakai akun KasmVNC `kasm`; passwordnya dari `XFCE_PASSWORD` atau
-digenerate sekali dan disimpan `0600` di `data/xfce-password.txt`.
-Rootfs proot bukan Ubuntu: Dockerfile membuatnya dengan `debootstrap`
-Debian Bookworm, lalu menginstall `xfce4`, `firefox-esr`, dan `.deb`
-KasmVNC Bookworm (SHA-256 terpaut) **ke dalam rootfs itu lewat proot**.
+`/api/db/status`, `POST /api/echo` (contoh pola POST), plus integrasi Xray
+sebagai proses samping.
 
 ### Xray VLESS di `/xray` (untuk NekoBox)
 
@@ -46,8 +31,11 @@ tidak diubah) ke Xray. UUID berasal dari `XRAY_UUID` bila diset dan valid,
 selainnya digenerate dan disimpan `0600` di `data/xray/uuid`.
 Share-link/subscription untuk NekoBox hanya dikeluarkan oleh
 `GET /api/xray/share` yang mewajibkan Basic Auth yang sama dengan OpenCode
-(`PUBLIC_HOST`/`XRAY_PUBLIC_PORT`/`XRAY_PUBLIC_TLS` menentukan isinya) —
-rute info biasa tidak pernah mengekspos UUID. Catatan upstream: Xray
+(`PUBLIC_HOST`/`XRAY_PUBLIC_PORT`/`XRAY_PUBLIC_TLS` menentukan isinya).
+`GET /xray` menampilkan URI VLESS sebagai teks dan memakai Basic Auth
+`XRAY_PAGE_PASSWORD` (fallback ke password OpenCode bila kosong).
+WebSocket upgrade pada `/xray` tetap diteruskan ke Xray; rute HTTP itu sendiri
+tidak membuka koneksi proxy. Catatan upstream: Xray
 v26.x memberi warning transpor WebSocket deprecated (disarankan XHTTP),
 tetapi VLESS-WS di versi terpaut ini tetap berfungsi dan terverifikasi.
 
@@ -68,17 +56,12 @@ saja bisa ketinggalan transaksi yang masih di `-wal`. Hasil snapshot adalah
 satu file utuh yang ter-checkpoint. Folder `data/` di-exclude dari git dan
 dari build context Docker karena berisi riwayat sesi.
 
-## Proot (Debian) dan desktop
-Image production memasang Proot `5.1.0-1.3` dari paket Debian Bookworm dan
-membuat rootfs **Debian 12 Bookworm** di `/opt/freeroot/rootfs` via
-`debootstrap`. Ke dalam rootfs itulah Dockerfile menginstall (lewat proot)
-`xfce4` + `firefox-esr` dari repo Debian resmi dan paket `.deb` KasmVNC
-Bookworm dengan SHA-256 terpaut per arsitektur, plus user desktop `kasm`
-dan konfigurasi di `xfce/` + `xfce-start.sh`. `proot-start` menjalankan
-shell Debian rootfs saat dipanggil manual. Di environment tertentu (mis.
-kernel gVisor) proot/ptrace bisa bermasalah dan platform menyediakan
-alternatif `root-start` berbasis `unshare+chroot` di luar project ini —
-gateway hanya bergantung pada rootfs proot untuk fitur `/xfce`.
+## Proot dan non-root runtime
+Image production memasang Proot `5.1.0-1.3`. Gateway berjalan sebagai user
+`node`; Xray dijalankan melalui `proot -r / -0` untuk mempertahankan pola
+rootless tanpa rootfs Debian terpisah. `-0` hanya memetakan identitas root di
+userland Proot dan tidak memberi hak root host/container. KasmVNC, XFCE, dan
+Firefox tidak disertakan.
 
 ## Build
 Docker multi-stage: stage build menjalankan `npm ci` + `tsc`, stage runtime
@@ -95,12 +78,8 @@ dengan Basic Auth; perubahan rute memerlukan rebuild/redeploy image.
 
 ## Verifikasi yang dilakukan
 Sintaks TypeScript tercompile bersih (`tsc --noEmit` + build), `sh -n` untuk
-`proot-start.sh` dan `xfce-start.sh`, SHA-256 aset KasmVNC/Xray dicocokkan
-dengan digest resmi GitHub Releases, dan gateway diuji lokal di port
-alternatif (di luar instance yang sedang berjalan): rute custom, proksi
-upstream terauntentikasi, strip-prefix `/xfce/` ke stub KasmVNC, upgrade
-WebSocket `/websockify` dan `/xfce/websockify`, share-link Xray (401 tanpa
-auth, link dengan auth), serta handshake WebSocket **ke Xray asli v26.12.22**
-lewat gateway (config lolos `xray run -test`). Build Docker itu sendiri —
-termasuk install XFCE/KasmVNC/Firefox-ESR di dalam proot — hanya bisa
-diverifikasi penuh di host/platform dengan Docker.
+`xray-proot.sh`, SHA-256 Xray dicocokkan dengan digest resmi GitHub
+Releases, dan gateway diuji lokal di port alternatif: rute custom, proksi
+upstream terauntentikasi, share-link Xray (401 tanpa auth, link dengan auth),
+serta handshake WebSocket ke Xray melalui gateway (config lolos
+`xray run -test`). Build Docker diuji terpisah di host dengan Docker.

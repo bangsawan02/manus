@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test Dockerfile di dalam GitHub Codespace (Docker-in-Docker):
 #   bash scripts/test-docker.sh
-# Berisi: build image -> jalankan container -> smoke test semua rute.
+# Berisi: build image -> jalankan container -> smoke test gateway dan Xray.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,7 +15,7 @@ D() {
   fi
 }
 
-echo "=== [1/4] Docker build (ini yang lama: XFCE + Firefox ESR via proot) ==="
+echo "=== [1/4] Docker build (gateway + Xray via rootless proot) ==="
 date
 D build -t opencweb:test .
 echo "=== Build selesai: $(date) ==="
@@ -26,6 +26,7 @@ D rm -f opencweb-test >/dev/null 2>&1 || true
 D run -d --name opencweb-test \
   -e NODE_ENV=production \
   -e OPENCODE_PASSWORD=codespace-smoke-password \
+  -e XRAY_PAGE_PASSWORD=codespace-xray-password \
   -e PUBLIC_HOST=localhost \
   -p 3000:3000 \
   -v "$PWD:/workspace" \
@@ -48,12 +49,26 @@ done
 echo "--- /healthz ---"
 curl -fs http://127.0.0.1:3000/healthz; echo
 echo "--- /api/xray/status ---"
-curl -fs http://127.0.0.1:3000/api/xray/status; echo
-echo "--- /api/xray/share (auth) ---"
-curl -fs -u opencode:codespace-smoke-password http://127.0.0.1:3000/api/xray/share | head -c 400; echo
-echo "--- /xfce/ (KasmVNC: 401 login / 200 = dua-duanya berarti upstream hidup) ---"
-curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:3000/xfce/
-
+xray_status=$(curl -fs http://127.0.0.1:3000/api/xray/status)
+echo "$xray_status"
+if [[ "$xray_status" != *'"running":true'* ]]; then
+  echo "GAGAL: Xray tidak berjalan melalui Proot. Log:"
+  D logs opencweb-test
+  exit 1
+fi
+echo "--- /xray URL auth ---"
+unauth_status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/xray)
+if [ "$unauth_status" != "401" ]; then
+  echo "GAGAL: /xray seharusnya meminta Basic Auth (HTTP 401), mendapat $unauth_status"
+  exit 1
+fi
+xray_url=$(curl -fs -u opencode:codespace-xray-password http://127.0.0.1:3000/xray)
+if [[ "$xray_url" != vless://* ]]; then
+  echo "GAGAL: /xray tidak mengembalikan URL VLESS"
+  exit 1
+fi
+echo "URL VLESS ditampilkan setelah autentikasi."
+curl -fs -o /dev/null -u opencode:codespace-smoke-password http://127.0.0.1:3000/api/xray/share
 echo "=== [4/4] Log terakhir container ==="
 D logs --tail 50 opencweb-test
 
@@ -61,6 +76,6 @@ cat <<'EOF'
 
 SELESAI. Container test tetap jalan dengan nama opencweb-test.
 Berhenti/bersihkan:  docker stop opencweb-test && docker rm opencweb-test
-Buka UI di tab Ports Codespace (port 3000), desktop di <url-port-3000>/xfce
+Gateway UI tersedia di tab Ports Codespace (port 3000).
 Jangan lupa stop/delete Codespace ini setelah selesai agar tidak boros menit.
 EOF

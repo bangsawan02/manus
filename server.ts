@@ -5,7 +5,6 @@
  * ------------------------------
  * Gateway di depan OpenCode Web (upstream, port internal):
  *   - Rute custom di file ini dicocokkan LEBIH DULU.
- *   - /xfce  -> desktop XFCE (KasmVNC di dalam rootfs Debian proot)
  *   - /xray  -> Xray VLESS WebSocket (untuk client seperti NekoBox)
  *   - Semua rute lain (termasuk WebSocket) diteruskan ke OpenCode.
  *   - DB OpenCode disimpan persisten di folder data workspace
@@ -28,6 +27,7 @@ import httpProxy from "http-proxy";
 const isProduction = process.env.NODE_ENV === "production";
 const password =
   process.env.OPENCODE_PASSWORD || (isProduction ? "" : "opencode-preview-only");
+const xrayPagePassword = process.env.XRAY_PAGE_PASSWORD || password;
 if (!password) {
   console.error(
     "OPENCODE_PASSWORD is required in production; refusing to start without authentication.",
@@ -63,12 +63,6 @@ function envFlag(name: string): boolean {
   const v = (process.env[name] || "").toLowerCase();
   return v === "1" || v === "true" || v === "yes";
 }
-
-// --- XFCE / KasmVNC (di dalam rootfs Debian proot) ---
-const xfceEnabled = envFlag("XFCE_ENABLED");
-const xfceRootfs = process.env.FREEROOT_ROOTFS || "/opt/freeroot/rootfs";
-const kasmPort = validPort(process.env.KASMVNC_PORT, 6901);
-const xfcePasswordFile = path.join(dataHome, "xfce-password.txt");
 
 // --- Xray VLESS WebSocket (untuk NekoBox dll) ---
 const xrayEnabled = envFlag("XRAY_ENABLED");
@@ -246,7 +240,7 @@ function dbStatus(): Record<string, unknown> {
 // Autentikasi Basic (dipakai untuk rute sensitif, mis. share-link Xray)
 // ---------------------------------------------------------------------------
 
-function passwordMatches(req: http.IncomingMessage): boolean {
+function passwordMatches(req: http.IncomingMessage, expectedPassword = password): boolean {
   const header = req.headers.authorization || "";
   if (!header.toLowerCase().startsWith("basic ")) return false;
   let decoded = "";
@@ -258,12 +252,16 @@ function passwordMatches(req: http.IncomingMessage): boolean {
   const sep = decoded.indexOf(":");
   if (sep < 0) return false;
   const given = Buffer.from(decoded.slice(sep + 1));
-  const expected = Buffer.from(password);
+  const expected = Buffer.from(expectedPassword);
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
-function requirePassword(req: http.IncomingMessage, res: http.ServerResponse): boolean {
-  if (passwordMatches(req)) return true;
+function requirePassword(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  expectedPassword = password,
+): boolean {
+  if (passwordMatches(req, expectedPassword)) return true;
   res.writeHead(401, {
     "www-authenticate": 'Basic realm="opencweb-gateway"',
     "content-type": "application/json; charset=utf-8",
@@ -381,44 +379,6 @@ function xrayShareLink(): Record<string, unknown> {
 }
 
 // ---------------------------------------------------------------------------
-// XFCE / KasmVNC di dalam rootfs Debian proot
-// ---------------------------------------------------------------------------
-
-function xfceStatus(): Record<string, unknown> {
-  const rootfs = xfceRootfs;
-  return {
-    enabled: xfceEnabled,
-    running: xfceRunning,
-    path: "/xfce",
-    kasmPort,
-    rootfs,
-    rootfsExists: fs.existsSync(path.join(rootfs, "usr", "bin", "bash")),
-    kasmvncInstalled: fs.existsSync(path.join(rootfs, "usr", "bin", "kasmvncserver")),
-    passwordFile: xfcePasswordFile,
-    passwordFileExists: fs.existsSync(xfcePasswordFile),
-  };
-}
-
-/** Password login KasmVNC (user "kasm"): dari env XFCE_PASSWORD, atau generate & simpan 0600. */
-function ensureXfcePassword(): string {
-  const fromEnv = (process.env.XFCE_PASSWORD || "").trim();
-  if (fromEnv) {
-    fs.writeFileSync(xfcePasswordFile, fromEnv + "\n", { mode: 0o600 });
-    return fromEnv;
-  }
-  try {
-    const saved = fs.readFileSync(xfcePasswordFile, "utf8").trim();
-    if (saved) return saved;
-  } catch {
-    // buat baru di bawah
-  }
-  const generated = crypto.randomBytes(18).toString("hex");
-  fs.writeFileSync(xfcePasswordFile, generated + "\n", { mode: 0o600 });
-  console.log(`XFCE: password KasmVNC (user kasm) dibuat di ${xfcePasswordFile}`);
-  return generated;
-}
-
-// ---------------------------------------------------------------------------
 // RUTE CUSTOM — tambah rute sesuka hati di sini.
 //
 // Urutan: rute di file ini dicocokkan lebih dahulu; yang tidak cocok
@@ -457,7 +417,6 @@ registerRoute("GET", "/api/gateway/info", (_req, res) => {
     workspace,
     dataHome,
     db: dbStatus(),
-    xfce: xfceStatus(),
     xray: xrayStatus(),
     routes: routeList(),
   });
@@ -472,14 +431,20 @@ registerRoute("GET", "/api/db/status", (_req, res) => {
 });
 
 // --- Xray ---
-// HTTP biasa ke /xray (bukan upgrade WebSocket): info singkat tanpa secret.
-registerRoute("GET", "/xray", (_req, res) => {
-  sendJson(res, 200, {
-    service: "xray-vless-ws",
-    wsPath: xrayWsPath,
-    note: "Endpoint ini hanya menerima koneksi WebSocket VLESS (hubungkan lewat NekoBox).",
-    shareLinkWithAuth: "GET /api/xray/share (Authorization: Basic opencode:<OPENCODE_PASSWORD>)",
+// HTTP GET displays the VLESS URI; WebSocket upgrades on this path still go to Xray.
+registerRoute("GET", "/xray", (req, res) => {
+  if (!requirePassword(req, res, xrayPagePassword)) return;
+  const share = xrayShareLink();
+  if (typeof share.link !== "string") {
+    sendJson(res, 503, share);
+    return;
+  }
+  res.writeHead(200, {
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
   });
+  res.end(`${share.link}\n`);
 });
 
 registerRoute("GET", "/api/xray/status", (_req, res) => {
@@ -514,16 +479,13 @@ registerRoute("POST", "/api/echo", async (req, res) => {
 
 let opencode: ChildProcess;
 let xray: ChildProcess | undefined;
-let xfce: ChildProcess | undefined;
 let xrayRunning = false;
-let xfceRunning = false;
 let server: http.Server;
 let stopping = false;
 
 function killChild(child: ChildProcess | undefined, signal: NodeJS.Signals): void {
   if (!child || child.pid === undefined) return;
   try {
-    // XFCE di-spawn detached (process group sendiri) supaya anak-anak proot ikut mati.
     process.kill(-child.pid, signal);
   } catch {
     try {
@@ -540,7 +502,6 @@ function shutdown(signal: NodeJS.Signals): void {
   server?.close();
   opencode?.kill(signal);
   killChild(xray, signal);
-  killChild(xfce, signal);
   setTimeout(() => process.exit(0), 1500).unref();
 }
 
@@ -562,59 +523,6 @@ function startXray(): void {
   xray.once("exit", (code, signal) => {
     xrayRunning = false;
     if (!stopping) console.error(`XRAY: proses keluar (code=${code}, signal=${signal}). Gateway tetap jalan; rute /xray akan 502.`);
-  });
-}
-
-function startXfce(): void {
-  if (!xfceEnabled) return;
-  const kasmBin = path.join(xfceRootfs, "usr", "bin", "kasmvncserver");
-  const startScript = path.join(xfceRootfs, "usr", "local", "bin", "xfce-start");
-  if (!fs.existsSync(kasmBin) || !fs.existsSync(startScript)) {
-    console.error(
-      `XFCE: KasmVNC/xfce-start belum ada di rootfs ${xfceRootfs}. ` +
-        "Build image Docker terbaru (Dockerfile menginstall xfce4 + KasmVNC + firefox-esr ke rootfs Debian proot).",
-    );
-    return;
-  }
-  ensureXfcePassword();
-  xfce = spawn(
-    "proot",
-    [
-      `--rootfs=${xfceRootfs}`,
-      "--change-id=1000:1000",
-      "-w",
-      "/home/kasm",
-      "-b",
-      "/dev",
-      "-b",
-      "/proc",
-      "-b",
-      "/sys",
-      "-b",
-      "/etc/resolv.conf",
-      "-b",
-      `${workspace}:/workspace`,
-      "-b",
-      `${dataHome}:/opencweb-data`,
-      "-b",
-      "/tmp:/tmp",
-      "/usr/bin/env",
-      "HOME=/home/kasm",
-      "USER=kasm",
-      "LOGNAME=kasm",
-      "/usr/local/bin/xfce-start",
-    ],
-    { stdio: ["ignore", "inherit", "inherit"], detached: true },
-  );
-  xfceRunning = true;
-  console.log(`XFCE: KasmVNC starting in proot rootfs ${xfceRootfs} on 127.0.0.1:${kasmPort} (route /xfce)`);
-  xfce.once("error", (error) => {
-    xfceRunning = false;
-    console.error(`XFCE: gagal start proot: ${error.message}`);
-  });
-  xfce.once("exit", (code, signal) => {
-    xfceRunning = false;
-    if (!stopping) console.error(`XFCE: proses keluar (code=${code}, signal=${signal}). Gateway tetap jalan; rute /xfce akan 502.`);
   });
 }
 
@@ -669,35 +577,17 @@ function main(): void {
   };
 
   const proxy = makeProxy(`http://127.0.0.1:${upstreamPort}`, "OpenCode");
-  const kasmProxy = makeProxy(`http://127.0.0.1:${kasmPort}`, "XFCE/KasmVNC");
   const xrayProxy = makeProxy(`http://127.0.0.1:${xrayPort}`, "Xray");
 
   server = http.createServer((request, response) => {
     let pathname = request.url || "/";
     let query = new URLSearchParams();
-    let rawSearch = "";
     try {
       const url = new URL(request.url || "/", "http://localhost");
       pathname = url.pathname;
       query = url.searchParams;
-      rawSearch = url.search;
     } catch {
       // pakai pathname mentah
-    }
-
-    // --- XFCE/KasmVNC di rute /xfce ---
-    // Aset web KasmVNC relatif ("./assets/..."), jadi cukup strip prefix /xfce.
-    // WebSocket-nya memakai path absolut /websockify di origin root; itu
-    // ditangani khusus di handler "upgrade" di bawah.
-    if (pathname === "/xfce") {
-      response.writeHead(302, { location: `/xfce/${rawSearch}` });
-      response.end();
-      return;
-    }
-    if (pathname.startsWith("/xfce/")) {
-      request.url = pathname.slice("/xfce".length) + rawSearch;
-      kasmProxy.web(request, response);
-      return;
     }
 
     const method = (request.method || "GET").toUpperCase();
@@ -716,11 +606,9 @@ function main(): void {
 
   server.on("upgrade", (request, socket, head) => {
     let pathname = request.url || "/";
-    let rawSearch = "";
     try {
       const url = new URL(request.url || "/", "http://localhost");
       pathname = url.pathname;
-      rawSearch = url.search;
     } catch {
       // pakai pathname mentah
     }
@@ -728,16 +616,6 @@ function main(): void {
     // Xray VLESS WebSocket: path dipertahankan persis (/xray), sesuai wsSettings.path di config Xray.
     if (pathname === xrayWsPath) {
       xrayProxy.ws(request, socket, head);
-      return;
-    }
-    // WebSocket KasmVNC selalu ke /websockify di root origin (path setting bawaan UI-nya).
-    if (pathname === "/websockify") {
-      kasmProxy.ws(request, socket, head);
-      return;
-    }
-    if (pathname === "/xfce" || pathname.startsWith("/xfce/")) {
-      request.url = pathname.slice("/xfce".length) + rawSearch || "/";
-      kasmProxy.ws(request, socket, head);
       return;
     }
     proxy.ws(request, socket, head);
@@ -752,7 +630,6 @@ function main(): void {
   });
 
   startXray();
-  startXfce();
 
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
@@ -762,6 +639,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, opencodeBinary, dbPath, xrayStatus, xfceStatus };
+export { routes, opencodeBinary, dbPath, xrayStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };
