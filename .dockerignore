@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+npm-debug.log*
+.git
+.manus-webdev
+.env
+.env.*
+!.env.example
+README.md
+requirements.md
+architecture.md
