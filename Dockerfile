@@ -6,6 +6,15 @@ COPY package.json package-lock.json ./
 RUN npm ci --include=dev
 COPY tsconfig.json server.ts ./
 RUN npm run build
+# Pangkas devDependencies dan paket platform @opencode/cli tak terpakai
+# SEKALI di stage build ini. node_modules hasil pangkasan inilah yang
+# disalin ke runtime stage — runtime stage tidak menjalankan `npm ci`
+# sama sekali, dan cold start instance juga tidak (dependencies utama,
+# termasuk OpenCode, baked ke image; self-install runtime hanya untuk
+# tool tambahan/desktop, bukan dependency aplikasi).
+RUN npm prune --omit=dev \
+    && rm -rf /app/node_modules/@opencode/cli-* \
+    && /app/node_modules/.bin/opencode --version
 
 # --- Stage 2: runtime ---
 FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
@@ -29,11 +38,11 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-    && rm -rf /var/lib/apt/lists/* \
-    && npm ci --omit=dev \
-    && rm -rf /app/node_modules/@opencode/cli-* \
-    && /app/node_modules/.bin/opencode --version
+    && rm -rf /var/lib/apt/lists/*
 
+# Dependencies produksi + hasil compile disalin dari stage build.
+# TIDAK ada `npm ci` di runtime stage maupun saat cold start.
+COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 
 # --- Xray-core (VLESS untuk NekoBox, di-route gateway di /xray) ---

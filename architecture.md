@@ -107,13 +107,18 @@ pernah diinstall di sini: `npm ci` di Dockerfile-lah yang memasangnya
 ke image saat build.
 
 ## Build
-Docker multi-stage: stage build menjalankan `npm ci` + `tsc`, stage runtime
-hanya `npm ci --omit=dev` + hasil `dist/`. Base image dipin dengan digest
+Docker multi-stage dengan **satu kali `npm ci`**: stage build menjalankan
+`npm ci --include=dev` + `tsc`, lalu `npm prune --omit=dev` membuang
+devDependencies dan paket platform `@opencode/cli-*` yang tidak terpakai
+(varian arsitektur/libc lain; binary yang jalan sudah disalin postinstall
+ke `cli/bin/`) — lalu `opencode --version` dijalankan sebagai bukti
+pengepasan itu aman. Stage runtime hanya menyalin `node_modules` hasil
+pangkasan + `dist/` dari stage build: **tidak ada `npm ci` di runtime
+stage, dan tidak ada `npm ci` saat cold start** — dependencies utama
+termasuk OpenCode baked ke image, sedangkan self-install runtime hanya
+untuk tool tambahan/desktop. Base image dipin dengan digest
 (`mirror.gcr.io/library/node:22-bookworm-slim@sha256:...`) di kedua stage.
-Setelah `npm ci` runtime, paket platform `@opencode/cli-*` yang tidak
-terpakai (varian arsitektur/libc lain) dihapus — binary yang jalan sudah
-disalin postinstall ke `cli/bin/` — lalu `opencode --version` dijalankan
-sebagai bukti pengepasan itu aman. Entrypoint runtime adalah
+Entrypoint runtime adalah
 `sh scripts/entrypoint.sh` (disalin di layer terakhir runtime stage)
 yang menjalankan self-install per instance lalu
 `exec node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
