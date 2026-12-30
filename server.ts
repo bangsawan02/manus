@@ -158,7 +158,8 @@ function matchPattern(pattern: string, pathname: string): Params | null {
 }
 
 function findRoute(method: string, pathname: string): { route: Route; params: Params } | null {
-  for (const route of routes) {
+  // Rute dinamis (runtime) didahulukan, lalu rute kode statis di file ini.
+  for (const route of [...dynamicRoutes, ...routes]) {
     if (route.method !== "ALL" && route.method !== method) continue;
     const params = matchPattern(route.pattern, pathname);
     if (params) return { route, params };
@@ -167,8 +168,201 @@ function findRoute(method: string, pathname: string): { route: Route; params: Pa
 }
 
 function routeList(): { method: string; pattern: string }[] {
-  return routes.map((r) => ({ method: r.method, pattern: r.pattern }));
+  return [...dynamicRoutes, ...routes].map((r) => ({ method: r.method, pattern: r.pattern }));
 }
+
+// ---------------------------------------------------------------------------
+// Rute dinamis tak terbatas (runtime, tanpa rebuild/restart)
+// ---------------------------------------------------------------------------
+// Ditambahkan lewat POST /api/routes (wajib Basic Auth) dan disimpan persisten
+// di data/dynamic-routes.json, jadi tetap aktif setelah gateway restart.
+// Aksi deklaratif yang didukung: "json" | "text" | "redirect" | "proxy".
+// String dalam body/location boleh memakai placeholder {{params.x}} dan
+// {{query.x}}. Tidak ada batas jumlah rute selain memori proses.
+
+type DynamicAction =
+  | { type: "json"; status?: number; body?: unknown }
+  | { type: "text"; status?: number; body?: string }
+  | { type: "redirect"; status?: number; location: string }
+  | { type: "proxy"; target: string; stripPrefix?: boolean };
+
+interface DynamicRouteDef {
+  id: string;
+  method: string;
+  pattern: string;
+  action: DynamicAction;
+}
+
+const dynamicRoutes: Route[] = [];
+const dynamicDefs: DynamicRouteDef[] = [];
+const dynamicFile = path.join(dataHome, "dynamic-routes.json");
+type AnyProxy = ReturnType<typeof httpProxy.createProxyServer>;
+const dynamicProxyCache = new Map<string, AnyProxy>();
+const DYNAMIC_RESERVED = ["/api/routes", "/api/routes/"];
+
+function substituteDeep(value: unknown, params: Params, query: URLSearchParams): unknown {
+  if (typeof value === "string") {
+    return value.replace(/\{\{(params|query)\.([^}]+)\}\}/g, (_m, kind: string, key: string) => {
+      const v = kind === "params" ? params[key] : query.get(key);
+      return v ?? "";
+    });
+  }
+  if (Array.isArray(value)) return value.map((v) => substituteDeep(v, params, query));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = substituteDeep(v, params, query);
+    }
+    return out;
+  }
+  return value;
+}
+
+function getDynamicProxy(target: string): AnyProxy {
+  let p = dynamicProxyCache.get(target);
+  if (!p) {
+    p = httpProxy.createProxyServer({ target, changeOrigin: true, xfwd: true, ws: true, timeout: 120_000 });
+    p.on("error", (_e, _req, resOrSocket) => {
+      const r = resOrSocket as http.ServerResponse;
+      if (resOrSocket && typeof r.writeHead === "function") {
+        if (!r.headersSent) r.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+        r.end("dynamic proxy target unavailable\n");
+      } else if (resOrSocket) {
+        (resOrSocket as unknown as { destroy?: () => void }).destroy?.();
+      }
+    });
+    dynamicProxyCache.set(target, p);
+  }
+  return p;
+}
+
+function dynamicHandler(def: DynamicRouteDef): RouteHandler {
+  return (req, res, params, query) => {
+    const a = def.action;
+    if (a.type === "json") {
+      sendJson(res, a.status ?? 200, substituteDeep(a.body ?? {}, params, query));
+    } else if (a.type === "text") {
+      res.writeHead(a.status ?? 200, {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(String(substituteDeep(a.body ?? "", params, query)));
+    } else if (a.type === "redirect") {
+      res.writeHead(a.status ?? 302, { location: String(substituteDeep(a.location, params, query)) });
+      res.end();
+    } else {
+      const rawUrl = req.url || "/";
+      const q = rawUrl.includes("?") ? rawUrl.slice(rawUrl.indexOf("?")) : "";
+      if (a.stripPrefix) {
+        req.url = "/" + (params["*"] ?? "") + q;
+      }
+      getDynamicProxy(a.target).web(req, res);
+    }
+  };
+}
+
+function validateDynamicRoute(input: unknown): DynamicRouteDef {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("body harus berupa objek JSON");
+  }
+  const o = input as Record<string, unknown>;
+  const method = String(o.method ?? "GET").toUpperCase();
+  const allowedMethods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ALL"];
+  if (!allowedMethods.includes(method)) throw new Error(`method tidak didukung: ${method}`);
+  const pattern = String(o.pattern ?? "");
+  if (!pattern.startsWith("/") || pattern.length > 200 || /\s/.test(pattern)) {
+    throw new Error("pattern harus diawali '/' dan tanpa spasi (maks 200 karakter)");
+  }
+  if (DYNAMIC_RESERVED.some((p) => pattern === p || pattern.startsWith("/api/routes/"))) {
+    throw new Error("pattern /api/routes/* adalah endpoint manajemen dan tidak boleh didaftarkan dinamis");
+  }
+  const rawAction = (o.action ?? {}) as Record<string, unknown>;
+  const type = String(rawAction.type ?? "");
+  const status = rawAction.status === undefined ? undefined : Number(rawAction.status);
+  if (status !== undefined && (!Number.isInteger(status) || status < 100 || status > 599)) {
+    throw new Error("action.status harus bilangan 100-599");
+  }
+  let action: DynamicAction;
+  if (type === "json") {
+    action = { type, status, body: rawAction.body ?? {} };
+  } else if (type === "text") {
+    action = { type, status, body: String(rawAction.body ?? "") };
+  } else if (type === "redirect") {
+    const location = String(rawAction.location ?? "");
+    const isLocal = location.startsWith("/") && !location.startsWith("//");
+    let isUrl = false;
+    try {
+      const u = new URL(location);
+      isUrl = u.protocol === "http:" || u.protocol === "https:";
+    } catch { /* bukan URL absolut */ }
+    if (!location || (!isLocal && !isUrl)) throw new Error("action.location harus path lokal (/...) atau URL http(s)");
+    action = { type, status, location };
+  } else if (type === "proxy") {
+    const target = String(rawAction.target ?? "");
+    let u: URL;
+    try {
+      u = new URL(target);
+    } catch {
+      throw new Error("action.target harus URL http(s) yang valid");
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("action.target harus http/https");
+    action = { type, target, stripPrefix: rawAction.stripPrefix === true };
+  } else {
+    throw new Error("action.type harus salah satu: json | text | redirect | proxy");
+  }
+
+  let id = String(o.id ?? "").trim();
+  if (!id) {
+    id = `${method.toLowerCase()}-${pattern}`.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) throw new Error("id hanya boleh aksara A-Za-z0-9._- (maks 64)");
+  let unique = id;
+  let n = 2;
+  while (dynamicDefs.some((d) => d.id === unique)) unique = `${id}-${n++}`;
+  return { id: unique, method, pattern, action };
+}
+
+function saveDynamicRoutes(): void {
+  fs.writeFileSync(dynamicFile, JSON.stringify(dynamicDefs, null, 2) + "\n", { mode: 0o600 });
+}
+
+function registerDynamicRoute(def: DynamicRouteDef): void {
+  dynamicDefs.push(def);
+  dynamicRoutes.push({ method: def.method, pattern: def.pattern, handler: dynamicHandler(def) });
+}
+
+function unregisterDynamicRoute(id: string): boolean {
+  const i = dynamicDefs.findIndex((d) => d.id === id);
+  if (i < 0) return false;
+  dynamicDefs.splice(i, 1);
+  dynamicRoutes.splice(i, 1);
+  saveDynamicRoutes();
+  return true;
+}
+
+function loadDynamicRoutes(): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(dynamicFile, "utf8"));
+  } catch {
+    return; // belum ada / belum valid: mulai kosong
+  }
+  if (!Array.isArray(parsed)) {
+    console.error(`Rute dinamis: ${dynamicFile} bukan array, diabaikan`);
+    return;
+  }
+  for (const item of parsed) {
+    try {
+      registerDynamicRoute(validateDynamicRoute(item));
+    } catch (err) {
+      console.error(`Rute dinamis dilewati: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (dynamicDefs.length) console.log(`Rute dinamis dimuat: ${dynamicDefs.length} dari ${dynamicFile}`);
+}
+
+loadDynamicRoutes();
 
 // ---------------------------------------------------------------------------
 // Integrasi dengan OpenCode upstream
@@ -423,7 +617,36 @@ registerRoute("GET", "/api/gateway/info", (_req, res) => {
 });
 
 registerRoute("GET", "/api/routes", (_req, res) => {
-  sendJson(res, 200, { routes: routeList() });
+  sendJson(res, 200, {
+    routes: routeList(),
+    dynamic: dynamicDefs,
+    management: {
+      add: "POST /api/routes (Basic Auth) body: {method, pattern, action:{type: json|text|redirect|proxy, ...}}",
+      remove: "DELETE /api/routes/by-id/:id (Basic Auth)",
+    },
+  });
+});
+
+// Tambah rute dinamis saat runtime — tak terbatas, tanpa rebuild/restart, persisten di data/dynamic-routes.json.
+registerRoute("POST", "/api/routes", async (req, res) => {
+  if (!requirePassword(req, res)) return;
+  try {
+    const def = validateDynamicRoute(await readJsonBody(req));
+    registerDynamicRoute(def);
+    saveDynamicRoutes();
+    sendJson(res, 201, { added: def, routes: routeList() });
+  } catch (err) {
+    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+registerRoute("DELETE", "/api/routes/by-id/:id", (req, res, params) => {
+  if (!requirePassword(req, res)) return;
+  if (unregisterDynamicRoute(params.id)) {
+    sendJson(res, 200, { removed: params.id, dynamic: dynamicDefs });
+  } else {
+    sendJson(res, 404, { error: `rute dinamis '${params.id}' tidak ditemukan` });
+  }
 });
 
 registerRoute("GET", "/api/db/status", (_req, res) => {
@@ -639,6 +862,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, opencodeBinary, dbPath, xrayStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

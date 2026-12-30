@@ -132,7 +132,9 @@ Rute bawaan di `server.ts`:
 | GET | `/readyz` | Cek upstream `/api/info` (dipakai healthcheck platform) |
 | GET | `/healthz` | Liveness gateway |
 | GET | `/api/gateway/info` | Info gateway + status DB + daftar rute |
-| GET | `/api/routes` | Daftar semua rute custom |
+| GET | `/api/routes` | Daftar semua rute (statis + dinamis) |
+| POST | `/api/routes` | Tambah rute dinamis saat runtime — **wajib Basic Auth** |
+| DELETE | `/api/routes/by-id/:id` | Hapus rute dinamis — **wajib Basic Auth** |
 | GET | `/api/db/status` | Ukuran DB + jumlah sesi/proyek/pesan |
 | GET | `/api/xray/status` | Status Xray (tanpa UUID) |
 | GET | `/xray` | URL VLESS sebagai teks — **wajib Basic Auth** |
@@ -156,6 +158,34 @@ registerRoute("GET", "/api/contoh/:id", (_req, res, params, query) => {
 - Helper tersedia: `sendJson(res, status, body)`, `readJsonBody(req)`, `readRawBody(req)`.
 - Rute custom menang atas upstream — jangan pakai pattern yang bentrok dengan
   rute OpenCode sendiri (mis. `/api/info`).
+
+### Rute dinamis tak terbatas (runtime, tanpa rebuild)
+
+Selain rute kode di atas, rute bisa ditambah **saat gateway berjalan** —
+jumlahnya tak terbatas, langsung aktif, dan persisten di
+`data/dynamic-routes.json` (tetap ada setelah restart/redeploy selama folder
+`data/` dipertahankan). Endpoint manajemennya wajib Basic Auth
+(`OPENCODE_PASSWORD`):
+
+```bash
+# Tambah rute JSON (pattern mendukung :param dan placeholder {{params.x}}/{{query.x}})
+curl -u opencode:'<OPENCODE_PASSWORD>' -X POST \
+  -H 'content-type: application/json' \
+  -d '{"id":"hello","method":"GET","pattern":"/api/hello/:name","action":{"type":"json","body":{"halo":"{{params.name}}"}}}'
+# ...langsung bisa diakses:
+curl https://<host>/api/hello/dunia
+
+# Hapus lagi:
+curl -u opencode:'<OPENCODE_PASSWORD>' -X DELETE https://<host>/api/routes/by-id/hello
+```
+
+Jenis `action` yang didukung: `json` (`body` apa pun), `text` (`body`
+teks), `redirect` (`location` lokal/URL, mendukung placeholder), dan
+`proxy` (`target` http/https, opsional `stripPrefix: true` untuk pattern
+`/*`). `method` boleh `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS/ALL`.
+Pattern `/api/routes` dan `/api/routes/*` dicadangkan untuk manajemen ini.
+Rute dinamis dicocokkan paling dulu (bisa menimpa rute statis), jadi pakai
+dengan sengaja. Daftar semua rute + definisi dinamis: `GET /api/routes`.
 
 ## DB OpenCode di workspace
 

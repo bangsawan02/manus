@@ -10,9 +10,14 @@ default yang aman.
 Node.js (hasil compile TypeScript) menerima trafik pada `PORT` (default 3000).
 Urutan penanganan:
 
-1. **Rute custom** (`routes` di `server.ts`) — dicocokkan per method + pattern
+1. **Rute dinamis runtime** (`dynamicRoutes`) — ditambahkan lewat
+   `POST /api/routes` (Basic Auth), tanpa batas jumlah, tanpa rebuild/restart,
+   persisten di `data/dynamic-routes.json`. Aksinya deklaratif: `json`,
+   `text`, `redirect`, `proxy` (dengan placeholder `{{params.x}}`/`{{query.x}}`).
+   Pattern manajemen `/api/routes/*` dicadangkan.
+2. **Rute custom kode** (`routes` di `server.ts`) — dicocokkan per method + pattern
    (`:param` per segmen, `/*` di akhir). Menang atas upstream.
-2. **Proxy** (`http-proxy`, HTTP + WebSocket) ke OpenCode internal di
+3. **Proxy** (`http-proxy`, HTTP + WebSocket) ke OpenCode internal di
    `127.0.0.1:OPENCODE_PORT` (default 4096).
 
 Rute bawaan: `/readyz` (readiness via cek internal `/api/info` memakai
