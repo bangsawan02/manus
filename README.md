@@ -104,6 +104,23 @@ Di Docker, `OPENCODE_DATA_HOME=/workspace/data` (volume) sehingga DB persisten
 di luar image. Folder `data/` lokal sengaja di-exclude dari build context
 (`.dockerignore`) — snapshot DB di workspace **tidak** ikut ter-build ke image.
 
+## Test build Dockerfile di GitHub Codespaces
+
+Repo ini punya `.devcontainer/` (Docker-in-Docker + Node 22) yang dipakai
+Codespace. Caranya: buka repo di GitHub → **Code → Create codespace on main**
+→ di terminal Codespace jalankan satu perintah:
+
+```bash
+bash scripts/test-docker.sh
+```
+
+Script itu me-build image, menjalankan container, lalu smoke-test
+`/readyz`, `/api/xray/status`, share-link Xray, dan `/xfce/`. UI bisa dibuka
+dari tab **Ports** Codespace (port 3000); desktop di `<url>/xfce`.
+Stop/delete Codespace setelah selesai supaya tidak boros menit.
+Catatan: sandbox agent pada umumnya tidak bisa menjalankan daemon Docker,
+sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
+
 ## Test build Dockerfile di GitHub Actions
 
 Workflow `.github/workflows/docker-build.yml` tersedia: build image lalu
