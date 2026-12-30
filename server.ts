@@ -78,9 +78,50 @@ const xrayUuidFile = path.join(xrayDir, "uuid");
 fs.mkdirSync(xrayDir, { recursive: true });
 
 // Untuk share-link NekoBox: host publik tempat gateway ini bisa dijangkau.
-const publicHost = (process.env.XRAY_PUBLIC_HOST || process.env.PUBLIC_HOST || "").trim();
+// Boleh dikosongkan — saat request masuk (mis. setelah publish di Manus yang
+// domainnya baru diketahui sesudahnya), host diturunkan dari header request.
+const envPublicHost = (process.env.XRAY_PUBLIC_HOST || process.env.PUBLIC_HOST || "").trim();
 const xrayPublicPort = validPort(process.env.XRAY_PUBLIC_PORT, 443);
 const publicTls = (process.env.XRAY_PUBLIC_TLS || "true").toLowerCase() !== "false";
+
+function firstHeader(value: string | string[] | undefined): string {
+  const v = Array.isArray(value) ? value[0] : value;
+  return (v || "").split(",")[0].trim();
+}
+
+/** Host/port/TLS publik untuk share-link: env menang, else header request (Host/X-Forwarded-*). */
+function publicHostForRequest(req?: http.IncomingMessage): { host: string; port: number; tls: boolean } {
+  let rawHost = envPublicHost;
+  let portFromHost: number | undefined;
+  if (!rawHost && req) {
+    rawHost = firstHeader(req.headers["x-forwarded-host"]) || firstHeader(req.headers.host);
+  }
+  let host = rawHost.trim().toLowerCase();
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end > 0) {
+      const rest = host.slice(end + 1);
+      if (rest.startsWith(":") && /^\d+$/.test(rest.slice(1))) portFromHost = Number(rest.slice(1));
+      host = host.slice(0, end + 1);
+    }
+  } else if (host.includes(":")) {
+    const idx = host.lastIndexOf(":");
+    const tail = host.slice(idx + 1);
+    if (/^\d+$/.test(tail)) {
+      portFromHost = Number(tail);
+      host = host.slice(0, idx);
+    }
+  }
+  const envPortSet = process.env.XRAY_PUBLIC_PORT !== undefined && process.env.XRAY_PUBLIC_PORT !== "";
+  const port = envPortSet ? xrayPublicPort : (portFromHost ?? xrayPublicPort);
+  let tls = publicTls;
+  if (req) {
+    const proto = firstHeader(req.headers["x-forwarded-proto"]).toLowerCase();
+    if (proto === "https") tls = true;
+    else if (proto === "http") tls = false;
+  }
+  return { host, port, tls };
+}
 
 // ---------------------------------------------------------------------------
 // Helper kecil untuk rute custom
@@ -574,11 +615,12 @@ function xrayStatus(): Record<string, unknown> {
 }
 
 /** Bangun share-link VLESS untuk ditempel ke NekoBox. UUID hanya keluar bila terautentikasi. */
-function xrayShareLink(): Record<string, unknown> {
-  if (!publicHost) {
+function xrayShareLink(req?: http.IncomingMessage): Record<string, unknown> {
+  const derived = publicHostForRequest(req);
+  if (!derived.host) {
     return {
-      error: "PUBLIC_HOST (atau XRAY_PUBLIC_HOST) belum diset; link belum bisa dibuat",
-      hint: "Set PUBLIC_HOST ke hostname publik server, mis. PUBLIC_HOST=example.com",
+      error: "Host publik belum diketahui (PUBLIC_HOST kosong dan tidak ada Host header)",
+      hint: "Set PUBLIC_HOST ke hostname publik server, mis. PUBLIC_HOST=example.com — atau panggil lewat domain publish-mu agar host diturunkan dari request",
     };
   }
   const uuid = xrayUuid();
@@ -588,25 +630,25 @@ function xrayShareLink(): Record<string, unknown> {
     path: xrayWsPath,
   });
   if (xrayTransport === "xhttp") params.set("mode", "auto");
-  if (publicTls) {
+  if (derived.tls) {
     params.set("security", "tls");
-    params.set("sni", publicHost);
+    params.set("sni", derived.host);
   }
-  params.set("host", publicHost);
-  const link = `vless://${uuid}@${publicHost}:${xrayPublicPort}?${params.toString()}#opencweb-xray`;
+  params.set("host", derived.host);
+  const link = `vless://${uuid}@${derived.host}:${derived.port}?${params.toString()}#opencweb-xray`;
   return {
     link,
     // Render verbatim untuk NekoBox: impor dari clipboard/link di app-nya.
     nekobox: {
       protocol: "VLESS",
-      server: publicHost,
-      port: xrayPublicPort,
+      server: derived.host,
+      port: derived.port,
       uuid,
       encryption: "none",
       transport: xrayTransport,
       wsPath: xrayWsPath,
-      tls: publicTls,
-      sni: publicTls ? publicHost : "",
+      tls: derived.tls,
+      sni: derived.tls ? derived.host : "",
       allowInsecure: false,
     },
   };
@@ -697,7 +739,7 @@ registerRoute("GET", "/api/db/status", (_req, res) => {
 // HTTP GET displays the VLESS URI; WebSocket upgrades on this path still go to Xray.
 registerRoute("GET", "/xray", (req, res) => {
   if (!requirePassword(req, res, xrayPagePassword)) return;
-  const share = xrayShareLink();
+  const share = xrayShareLink(req);
   if (typeof share.link !== "string") {
     sendJson(res, 503, share);
     return;
@@ -717,7 +759,8 @@ registerRoute("GET", "/api/xray/status", (_req, res) => {
 // Share-link VLESS untuk NekoBox. Mengandung UUID (secret) -> wajib Basic Auth.
 registerRoute("GET", "/api/xray/share", (req, res) => {
   if (!requirePassword(req, res)) return;
-  sendJson(res, 200, { publicHost: publicHost || null, publicPort: xrayPublicPort, tls: publicTls, ...xrayShareLink() });
+  const derived = publicHostForRequest(req);
+  sendJson(res, 200, { publicHost: derived.host || null, publicPort: derived.port, tls: derived.tls, ...xrayShareLink(req) });
 });
 
 // Contoh rute POST: menerima JSON dan memantulkannya kembali.

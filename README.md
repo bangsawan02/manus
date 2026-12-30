@@ -75,7 +75,7 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
-| `PUBLIC_HOST` | — | Host publik untuk share-link NekoBox |
+| `PUBLIC_HOST` | *(dari request)* | Host publik share-link; kosong = diturunkan dari `Host`/`X-Forwarded-Host` (publish Manus), env tetap menang bila diisi |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
 | `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
 
@@ -210,9 +210,14 @@ dengan inbound VLESS WebSocket yang hanya listen internal
 teks dan mewajibkan Basic Auth karena URL memuat UUID. WebSocket upgrade pada
 path yang sama tetap diteruskan ke Xray.
 
-1. Set host publikmu, mis. di `.env`: `PUBLIC_HOST=example.com`
-   (port TLS mengikuti `XRAY_PUBLIC_PORT` default 443 dan
-   `XRAY_PUBLIC_TLS=true`).
+1. Host publik untuk link: biarkan kosong — gateway menurunkannya dari
+   header `Host`/`X-Forwarded-Host` pada request yang masuk, jadi domain
+   hasil publish (mis. subdomain Manus yang baru diketahui setelah publish
+   atau custom domain yang dipasang belakangan) langsung benar di link.
+   Port mengikuti `XRAY_PUBLIC_PORT` bila diset, selain itu dari header
+   `Host` atau default 443; skema TLS mengikuti `X-Forwarded-Proto`.
+   Untuk mematok hostname sendiri, set `PUBLIC_HOST=example.com` — nilai
+   env selalu menang atas header request.
 2. Tampilkan/copy URL VLESS (mengandung UUID rahasia, wajib auth):
    ```bash
    curl -u opencode:'<XRAY_PAGE_PASSWORD>' https://example.com/xray

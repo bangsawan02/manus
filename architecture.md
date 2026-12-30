@@ -36,7 +36,10 @@ tidak diubah) ke Xray. UUID berasal dari `XRAY_UUID` bila diset dan valid,
 selainnya digenerate dan disimpan `0600` di `data/xray/uuid`.
 Share-link/subscription untuk NekoBox hanya dikeluarkan oleh
 `GET /api/xray/share` yang mewajibkan Basic Auth yang sama dengan OpenCode
-(`PUBLIC_HOST`/`XRAY_PUBLIC_PORT`/`XRAY_PUBLIC_TLS` menentukan isinya).
+(isinya ditentukan `PUBLIC_HOST`/`XRAY_PUBLIC_PORT`/`XRAY_PUBLIC_TLS` bila
+diset, selain itu diturunkan dari header `Host`/`X-Forwarded-*` pada request
+yang masuk — penting untuk publish Manus yang domainnya baru diketahui
+setelah deploy).
 `GET /xray` menampilkan URI VLESS sebagai teks dan memakai Basic Auth
 `XRAY_PAGE_PASSWORD` (fallback ke password OpenCode bila kosong).
 WebSocket upgrade pada `/xray` tetap diteruskan ke Xray; rute HTTP itu sendiri
