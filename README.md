@@ -148,15 +148,13 @@ Stop/delete Codespace setelah selesai supaya tidak boros menit.
 Catatan: sandbox agent pada umumnya tidak bisa menjalankan daemon Docker,
 sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
 
-## Test build Dockerfile di GitHub Actions
+## Test build Dockerfile
 
-Workflow `.github/workflows/docker-build.yml` tersedia: build image lalu
-smoke-test container (`/readyz`, `/api/xray/status`, dan share-link).
-Push folder project ini ke repo GitHub (folder `data/`, `node_modules/`,
-dan `dist/` sudah di-ignore), lalu buka tab **Actions → Docker build test →
-Run workflow**. Cara ini yang benar-benar menjalankan Docker asli, karena
-sandbox agent pada umumnya (termasuk OpenHands biasa) tidak bisa menjalankan
-daemon Docker di dalamnya.
+Workflow GitHub Actions (`.github/workflows/docker-build.yml`) telah
+dihapus dari repo ini. Verifikasi build Docker dilakukan manual lewat
+`scripts/test-docker.sh` di Codespaces (bagian sebelumnya), yang
+menjalankan Docker asli: build image lalu smoke-test container
+(`/readyz`, `/healthz`, `/api/xray/status`, dan share-link).
 
 ## Rute custom (gateway)
 
