@@ -80,7 +80,18 @@ privat/loopback/link-local ke outbound `blackhole`
 Proses Xray yang keluar/crash di-respawn gateway dengan backoff
 (2 detik, digandakan sampai maks 30 detik, direset setelah bertahan
 >60 detik); saat shutdown yang disengaja respawn dimatikan.
-KasmVNC, XFCE, dan Firefox tidak disertakan.
+Desktop XFCE/KasmVNC tersedia sebagai **install runtime** di rute
+`/xfce` (`scripts/install-desktop.sh`, config di `xfce/`): mode
+`SELFINSTALL_DESKTOP=auto` (default) memasang stack secara malas saat
+akses pertama yang terautentikasi, mode `1` saat boot, mode `0` mati.
+Password KasmVNC user `kasm` disamakan persis dengan
+`OPENCODE_PASSWORD` dan dibuat gateway lewat stdin `kasmvncpasswd`
+tiap start (tanpa env/file plaintext baru). Xray/OpenCode tidak masuk
+pola ini — keduanya tetap baked saat build. Stack desktop berukuran
+orde GB dan sesi XFCE+Chrome itu berat: di instance 512 MB ala Manus
+hampir pasti tidak muat, dan kegagalan install sengaja tidak mematikan
+gateway (log + HTTP 503 di `/xfce`). Firefox tidak disertakan; browser
+desktopnya Chrome (amd64) / Chromium (arm64).
 
 Entrypoint runtime adalah `sh scripts/entrypoint.sh`: script itu
 menjalankan `scripts/selfinstall.sh` sekali di awal setiap instance
@@ -127,5 +138,10 @@ Perubahan self-install/respawn diverifikasi dengan `sh -n` kedua script,
 uji jalan `scripts/selfinstall.sh` di sandbox container (run pertama
 memasang `sudo`/`procps`/`git` dalam hitungan detik, run kedua no-op via
 marker, dan `sudo`/`ps`/`free`/`uptime`/`git` terverifikasi ada), serta
-`tsc --noEmit` dan `npm run build` yang bersih.
+`tsc --noEmit` dan `npm run build` yang bersih. Perubahan desktop
+diverifikasi sebatas `sh -n` semua script baru, `tsc` bersih, ketersediaan
+paket apt yang dipakai, dan smoke check di `scripts/test-docker.sh`
+(`/api/xfce/status` + HTTP 401 di `/xfce` tanpa auth, tanpa memicu
+install); E2E sesi XFCE membutuhkan host Docker asli (Codespace/VPS)
+dan belum dijalankan di sandbox agent.
 Build Docker diuji terpisah di host dengan Docker.

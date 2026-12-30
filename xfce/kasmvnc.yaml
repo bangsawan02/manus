@@ -1,0 +1,17 @@
+# Konfigurasi KasmVNC untuk user "kasm".
+# Ditempatkan scripts/install-desktop.sh ke /home/kasm/.vnc/kasmvnc.yaml
+# Listen hanya di loopback container: trafik publik masuk lewat gateway
+# di rute /xfce (server.ts), KasmVNC sendiri tidak diekspos langsung.
+network:
+  protocol: http
+  interface: 127.0.0.1
+  websocket_port: 6901
+  ssl:
+    require_ssl: false
+desktop:
+  resolution:
+    width: 1600
+    height: 900
+  allow_resize: true
+command_line:
+  prompt: false

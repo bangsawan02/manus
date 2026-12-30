@@ -22,7 +22,8 @@ ENV NODE_ENV=production \
     XRAY_BLOCK_PRIVATE=true \
     XRAY_BIN=/usr/local/bin/xray \
     SELFINSTALL_APT="sudo procps git" \
-    SELFINSTALL_NPM=""
+    SELFINSTALL_NPM="" \
+    SELFINSTALL_DESKTOP=auto
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -66,8 +67,9 @@ RUN mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode
 # tidak membatalkan cache layer npm ci / download Xray.
 # Container SENGAJA tetap root: self-install apt saat boot membutuhkan
 # root. Lihat bagian "Root container" di README.md untuk konsekuensinya.
-COPY scripts/entrypoint.sh scripts/selfinstall.sh ./scripts/
-RUN chmod +x scripts/entrypoint.sh scripts/selfinstall.sh
+COPY scripts/entrypoint.sh scripts/selfinstall.sh scripts/install-desktop.sh scripts/xfce-start.sh ./scripts/
+COPY xfce/ ./xfce/
+RUN chmod +x scripts/entrypoint.sh scripts/selfinstall.sh scripts/install-desktop.sh scripts/xfce-start.sh xfce/xstartup
 USER root
 EXPOSE 3000
 ENTRYPOINT ["sh", "scripts/entrypoint.sh"]

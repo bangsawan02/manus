@@ -11,10 +11,11 @@ DB OpenCode disimpan persisten di folder `data/` workspace project
 tidak hilang selama workspace dipertahankan.
 
 Kontainer SENGAJA menjalankan gateway, OpenCode, dan Xray sebagai root
-di dalam namespace container (tanpa Proot/rootfs terpisah); KasmVNC,
-XFCE, dan Firefox tidak disertakan. Root dibutuhkan agar boot-time
-self-install bisa memasang tool tambahan via apt di setiap instance
-baru.
+di dalam namespace container (tanpa Proot/rootfs terpisah); Firefox
+tidak disertakan (browser desktopnya Chrome/Chromium), dan desktop
+XFCE/KasmVNC tersedia sebagai install runtime di `/xfce` (bukan baked).
+Root dibutuhkan agar boot-time self-install bisa memasang tool
+tambahan via apt di setiap instance baru.
 
 Gateway juga menjalankan Xray-core (VLESS; transport WebSocket default,
 XHTTP sebagai opsi) sebagai proxy keluar
@@ -35,6 +36,9 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
   (keputusan sadar, lihat di atas): pemegang `OPENCODE_PASSWORD` pada
   praktiknya punya akses root di dalam container, jadi password harus
   kuat dan acak.
+- Desktop KasmVNC hanya listen di loopback (`127.0.0.1:<KASMVNC_PORT>`);
+  publik hanya lewat rute `/xfce` setelah Basic Auth, dan password
+  KasmVNC user `kasm` sama persis dengan `OPENCODE_PASSWORD`.
 - Secara default outbound Xray memblokir IP privat/loopback/link-local
   (`XRAY_BLOCK_PRIVATE=true`) agar proxy tidak bisa dipakai memindai
   layanan internal.
@@ -67,3 +71,9 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
 10. Xray yang crash di-respawn gateway dengan backoff (2s → maks 30s,
     direset setelah bertahan >60s); UUID stabil antar cold restart hanya
     bila `XRAY_UUID` dipin dari secret env platform.
+11. Desktop XFCE/KasmVNC/Chrome/Playwright tersedia di rute `/xfce`
+    sebagai install runtime (bukan baked; Xray dan OpenCode tetap baked
+    dan tidak diinstall ulang oleh self-install): mode
+    `SELFINSTALL_DESKTOP` `auto` memasang malas saat akses pertama
+    terautentikasi, `1` saat boot, `0` menonaktifkan; password KasmVNC
+    sama dengan `OPENCODE_PASSWORD`.

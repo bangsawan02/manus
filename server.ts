@@ -6,6 +6,7 @@
  * Gateway di depan OpenCode Web (upstream, port internal):
  *   - Rute custom di file ini dicocokkan LEBIH DULU.
  *   - /xray  -> Xray VLESS WebSocket (untuk client seperti NekoBox)
+ *   - /xfce  -> desktop XFCE via KasmVNC (install malas saat pertama diakses)
  *   - Semua rute lain (termasuk WebSocket) diteruskan ke OpenCode.
  *   - DB OpenCode disimpan persisten di folder data workspace
  *     (OPENCODE_DATA_HOME, default: <project>/data).
@@ -76,6 +77,23 @@ const xrayDir = path.join(dataHome, "xray");
 const xrayConfigPath = path.join(xrayDir, "config.json");
 const xrayUuidFile = path.join(xrayDir, "uuid");
 fs.mkdirSync(xrayDir, { recursive: true });
+
+// --- Desktop XFCE/KasmVNC di /xfce (install runtime, BUKAN baked) ---
+// Berbeda dengan Xray/OpenCode yang baked ke image saat docker build,
+// stack desktop (XFCE + KasmVNC + Chrome + Playwright) dipasang
+// saat runtime oleh scripts/install-desktop.sh:
+//   SELFINSTALL_DESKTOP=1     -> install + start saat boot instance
+//   SELFINSTALL_DESKTOP=auto  -> install malas saat /xfce pertama diakses (default)
+//   SELFINSTALL_DESKTOP=0     -> desktop nonaktif total
+const desktopMode = (process.env.SELFINSTALL_DESKTOP || "auto").toLowerCase();
+const xfceEnabled = desktopMode !== "0";
+const kasmPort = validPort(process.env.KASMVNC_PORT, 6901);
+const xfcePath = "/xfce";
+const kasmUser = "kasm";
+const kasmHome = "/home/kasm";
+const npmPrefixDir = process.env.SELFINSTALL_NPM_PREFIX || "/workspace/selfinstall";
+const playwrightBrowsersPath =
+  process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(npmPrefixDir, "ms-playwright");
 
 // Untuk share-link NekoBox: host publik tempat gateway ini bisa dijangkau.
 // Boleh dikosongkan — saat request masuk (mis. setelah publish di Manus yang
@@ -655,6 +673,192 @@ function xrayShareLink(req?: http.IncomingMessage): Record<string, unknown> {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop XFCE/KasmVNC di /xfce (install runtime, bukan baked — lihat
+// scripts/install-desktop.sh). Xray & OpenCode TIDAK ikut pola ini:
+// keduanya baked ke image saat docker build dan tidak pernah diinstall
+// ulang oleh self-install.
+// ---------------------------------------------------------------------------
+
+function desktopInstalled(): boolean {
+  return fs.existsSync("/usr/bin/kasmvncserver") && fs.existsSync("/usr/bin/startxfce4");
+}
+
+function chromeInstalled(): boolean {
+  return fs.existsSync("/usr/bin/google-chrome") || fs.existsSync("/usr/bin/chromium");
+}
+
+function playwrightInstalled(): boolean {
+  return (
+    fs.existsSync(path.join(npmPrefixDir, "node_modules", ".bin", "playwright")) &&
+    fs.existsSync(playwrightBrowsersPath)
+  );
+}
+
+function xfceStatus(): Record<string, unknown> {
+  return {
+    enabled: xfceEnabled,
+    mode: desktopMode,
+    running: xfceRunning,
+    installing: desktopInstalling,
+    path: xfcePath,
+    kasmPort,
+    kasmvncInstalled: fs.existsSync("/usr/bin/kasmvncserver"),
+    xfceInstalled: desktopInstalled(),
+    chromeInstalled: chromeInstalled(),
+    playwrightInstalled: playwrightInstalled(),
+    playwrightBrowsersPath,
+    kasmUser,
+  };
+}
+
+/** uid/gid user "kasm" dari /etc/passwd (fallback 1001:1001, dibuat install-desktop.sh). */
+function kasmIds(): { uid: number; gid: number } {
+  try {
+    for (const line of fs.readFileSync("/etc/passwd", "utf8").split("\n")) {
+      const parts = line.split(":");
+      if (parts[0] === kasmUser) {
+        const uid = Number(parts[2]);
+        const gid = Number(parts[3]);
+        if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid };
+      }
+    }
+  } catch {
+    // fallback di bawah
+  }
+  return { uid: 1001, gid: 1001 };
+}
+
+/**
+ * Tulis password KasmVNC user "kasm" ke ~/.kasmpasswd.
+ * Passwordnya SAMA PERSIS dengan OPENCODE_PASSWORD (sengaja, satu
+ * password untuk semuanya), diserahkan lewat stdin kasmvncpasswd —
+ * tidak lewat argv, env, maupun file plaintext.
+ */
+function ensureDesktopPassword(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const { uid, gid } = kasmIds();
+    const child = spawn("kasmvncpasswd", ["-u", kasmUser, "-w"], {
+      uid,
+      gid,
+      stdio: ["pipe", "ignore", "inherit"],
+      env: {
+        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+        HOME: kasmHome,
+        USER: kasmUser,
+        LOGNAME: kasmUser,
+      },
+    });
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    child.once("error", (error) => {
+      console.error(`XFCE: gagal menjalankan kasmvncpasswd: ${error.message}`);
+      done(false);
+    });
+    child.once("exit", (code) => done(code === 0));
+    if (!child.stdin) {
+      done(false);
+      return;
+    }
+    child.stdin.once("error", () => {});
+    child.stdin.end(`${password}\n${password}\n`);
+  });
+}
+
+function startDesktop(): void {
+  if (!xfceEnabled || xfceRunning || desktopStarting) return;
+  if (!desktopInstalled()) {
+    console.error(
+      "XFCE: stack desktop belum terinstall. Install terjadi otomatis saat /xfce pertama diakses, atau saat boot bila SELFINSTALL_DESKTOP=1.",
+    );
+    return;
+  }
+  const startScript = path.join(projectRoot, "scripts", "xfce-start.sh");
+  if (!fs.existsSync(startScript)) {
+    console.error(`XFCE: scripts/xfce-start.sh tidak ditemukan di ${startScript}`);
+    return;
+  }
+  const { uid, gid } = kasmIds();
+  desktopStarting = true;
+  void ensureDesktopPassword().then((ok) => {
+    desktopStarting = false;
+    if (!ok || stopping || xfceRunning) {
+      if (!ok) console.error("XFCE: password KasmVNC gagal dibuat; desktop tidak distart");
+      return;
+    }
+    xfce = spawn("sh", [startScript], {
+      uid,
+      gid,
+      // Process group sendiri supaya killChild(-pid) saat shutdown ikut
+      // mematikan pohon KasmVNC/XFCE di bawahnya.
+      detached: true,
+      stdio: ["ignore", "inherit", "inherit"],
+      env: {
+        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+        HOME: kasmHome,
+        USER: kasmUser,
+        LOGNAME: kasmUser,
+        DISPLAY: ":1",
+        LANG: process.env.LANG || "C.UTF-8",
+        PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath,
+      },
+    });
+    xfceRunning = true;
+    console.log(`XFCE: KasmVNC starting on 127.0.0.1:${kasmPort} (route ${xfcePath}, password = OPENCODE_PASSWORD)`);
+    xfce.once("error", (error) => {
+      xfceRunning = false;
+      console.error(`XFCE: gagal start: ${error.message}`);
+    });
+    xfce.once("exit", (code, signal) => {
+      xfceRunning = false;
+      if (stopping) return;
+      console.error(`XFCE: proses keluar (code=${code}, signal=${signal}). Restart dalam 3 detik...`);
+      setTimeout(startDesktop, 3000);
+    });
+  });
+}
+
+/**
+ * Picu install desktop malas (sekali per proses gateway). Dipakai handler
+ * /xfce saat stack belum terpasang: user mendapat 503 "sedang diinstall",
+ * dan setelah script selesai desktop langsung distart.
+ */
+function triggerDesktopInstall(): void {
+  if (desktopInstalling) return;
+  const script = path.join(projectRoot, "scripts", "install-desktop.sh");
+  if (!fs.existsSync(script)) {
+    console.error(`XFCE: scripts/install-desktop.sh tidak ditemukan di ${script}`);
+    return;
+  }
+  desktopInstalling = true;
+  console.log("XFCE: menginstall stack desktop (pertama kali; bisa beberapa menit)...");
+  const child = spawn("sh", [script], {
+    cwd: projectRoot,
+    env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  child.once("error", (error) => {
+    desktopInstalling = false;
+    console.error(`XFCE: gagal menjalankan install-desktop.sh: ${error.message}`);
+  });
+  child.once("exit", (code, signal) => {
+    desktopInstalling = false;
+    if (code === 0) {
+      console.log("XFCE: install desktop selesai; menjalankan KasmVNC");
+      startDesktop();
+    } else {
+      console.error(
+        `XFCE: install desktop gagal (code=${code}, signal=${signal}); /xfce tetap tidak tersedia, kunjungi lagi untuk mencoba ulang`,
+      );
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // RUTE CUSTOM — tambah rute sesuka hati di sini.
 //
 // Urutan: rute di file ini dicocokkan lebih dahulu; yang tidak cocok
@@ -756,6 +960,11 @@ registerRoute("GET", "/api/xray/status", (_req, res) => {
   sendJson(res, 200, xrayStatus());
 });
 
+// Status desktop (tanpa secret): dipakai halaman "sedang diinstall" di /xfce untuk polling.
+registerRoute("GET", "/api/xfce/status", (_req, res) => {
+  sendJson(res, 200, xfceStatus());
+});
+
 // Share-link VLESS untuk NekoBox. Mengandung UUID (secret) -> wajib Basic Auth.
 registerRoute("GET", "/api/xray/share", (req, res) => {
   if (!requirePassword(req, res)) return;
@@ -789,6 +998,10 @@ let xrayRunning = false;
 // Backoff respawn Xray: mulai 2 detik, digandakan tiap crash beruntun
 // sampai maksimum 30 detik; direset begitu satu proses bertahan >60s.
 let xrayRestartDelayMs = 2000;
+let xfce: ChildProcess | undefined;
+let xfceRunning = false;
+let desktopInstalling = false;
+let desktopStarting = false;
 let server: http.Server;
 let stopping = false;
 
@@ -811,6 +1024,7 @@ function shutdown(signal: NodeJS.Signals): void {
   server?.close();
   opencode?.kill(signal);
   killChild(xray, signal);
+  killChild(xfce, signal);
   setTimeout(() => process.exit(0), 1500).unref();
 }
 
@@ -897,14 +1111,17 @@ function main(): void {
 
   const proxy = makeProxy(`http://127.0.0.1:${upstreamPort}`, "OpenCode");
   const xrayProxy = makeProxy(`http://127.0.0.1:${xrayPort}`, "Xray");
+  const xfceProxy = makeProxy(`http://127.0.0.1:${kasmPort}`, "XFCE/KasmVNC");
 
   server = http.createServer((request, response) => {
     let pathname = request.url || "/";
     let query = new URLSearchParams();
+    let rawSearch = "";
     try {
       const url = new URL(request.url || "/", "http://localhost");
       pathname = url.pathname;
       query = url.searchParams;
+      rawSearch = url.search;
     } catch {
       // pakai pathname mentah
     }
@@ -913,6 +1130,39 @@ function main(): void {
     // (bukan upgrade WebSocket, dan bukan halaman share-link).
     if (xrayTransport === "xhttp" && pathname === xrayWsPath) {
       xrayProxy.web(request, response);
+      return;
+    }
+
+    // --- Desktop XFCE/KasmVNC di /xfce ---
+    // Aset web KasmVNC relatif ("./assets/..."), jadi cukup strip prefix /xfce.
+    // WebSocket-nya memakai path absolut /websockify di origin root; itu
+    // ditangani khusus di handler "upgrade" di bawah.
+    // Pertama kali diakses (stack belum terinstall): picu install malas
+    // sekali jalan dan jawab 503 — JANGAN proxy, desktop-nya belum ada.
+    if (pathname === xfcePath || pathname.startsWith(`${xfcePath}/`)) {
+      if (!requirePassword(request, response)) return;
+      if (!xfceEnabled) {
+        response.writeHead(503, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+        response.end("Desktop dinonaktifkan (SELFINSTALL_DESKTOP=0).\n");
+        return;
+      }
+      if (!desktopInstalled()) {
+        triggerDesktopInstall();
+        response.writeHead(503, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+        response.end(
+          "Desktop XFCE sedang diinstall otomatis (XFCE + KasmVNC + Chrome + Playwright).\n" +
+            "Proses ini bisa beberapa menit dan hanya sekali per instance. Pantau /api/xfce/status lalu muat ulang /xfce.\n",
+        );
+        return;
+      }
+      if (!xfceRunning) startDesktop();
+      if (pathname === xfcePath) {
+        response.writeHead(302, { location: `${xfcePath}/${rawSearch}` });
+        response.end();
+        return;
+      }
+      request.url = pathname.slice(xfcePath.length) + rawSearch;
+      xfceProxy.web(request, response);
       return;
     }
 
@@ -932,9 +1182,11 @@ function main(): void {
 
   server.on("upgrade", (request, socket, head) => {
     let pathname = request.url || "/";
+    let rawSearch = "";
     try {
       const url = new URL(request.url || "/", "http://localhost");
       pathname = url.pathname;
+      rawSearch = url.search;
     } catch {
       // pakai pathname mentah
     }
@@ -942,6 +1194,28 @@ function main(): void {
     // Xray VLESS WebSocket: path dipertahankan persis (/xray), sesuai wsSettings.path di config Xray.
     if (pathname === xrayWsPath) {
       xrayProxy.ws(request, socket, head);
+      return;
+    }
+    // WebSocket KasmVNC selalu ke /websockify di root origin (path bawaan UI-nya).
+    // Di level gateway jalur ini tidak membawa Basic Auth (browser tidak
+    // mengirim header Authorization khusus untuk WebSocket) — perlindungannya
+    // adalah login KasmVNC itu sendiri, yang passwordnya sama dengan
+    // OPENCODE_PASSWORD (dibuat ensureDesktopPassword).
+    if (pathname === "/websockify") {
+      if (!xfceEnabled || !desktopInstalled()) {
+        socket.destroy();
+        return;
+      }
+      xfceProxy.ws(request, socket, head);
+      return;
+    }
+    if (pathname === xfcePath || pathname.startsWith(`${xfcePath}/`)) {
+      if (!xfceEnabled || !desktopInstalled()) {
+        socket.destroy();
+        return;
+      }
+      request.url = pathname.slice(xfcePath.length) + rawSearch || "/";
+      xfceProxy.ws(request, socket, head);
       return;
     }
     proxy.ws(request, socket, head);
@@ -956,6 +1230,9 @@ function main(): void {
   });
 
   startXray();
+  // Mode boot: stack desktop sudah diinstall entrypoint (SELFINSTALL_DESKTOP=1),
+  // langsung nyalakan. Mode auto: start malas lewat rute /xfce.
+  if (desktopMode === "1") startDesktop();
 
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
@@ -965,6 +1242,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

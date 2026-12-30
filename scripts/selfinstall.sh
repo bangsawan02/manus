@@ -23,6 +23,13 @@
 # - Dependency utama aplikasi (@opencode/cli, http-proxy) TIDAK diinstall
 #   di sini — sudah baked ke image saat docker build. Self-install hanya
 #   untuk tool tambahan yang memang tidak ada di base image.
+# - Xray dan OpenCode juga TIDAK diinstall di sini, dengan alasan yang
+#   sama: keduanya baked ke image saat docker build (Xray-core terunduh
+#   dan terverifikasi SHA-256 di Dockerfile, OpenCode via `npm ci`).
+# - Satu-satunya pengecualian besar adalah stack desktop
+#   (XFCE + KasmVNC + Chrome + Playwright) lewat install-desktop.sh:
+#   mode SELFINSTALL_DESKTOP: "1" = install saat boot, "auto" (default)
+#   = install malas saat /xfce pertama kali diakses, "0" = nonaktif.
 # - Ingat batas startup Cloud Run: container harus listen di $PORT dalam
 #   4 menit setelah start. Jaga daftar paket tetap ramping.
 
@@ -31,6 +38,8 @@ set -eu
 log() {
   printf '[selfinstall] %s %s\n' "$(date -u +%FT%TZ 2>/dev/null || printf 'boot')" "$*"
 }
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 APT_PACKAGES="${SELFINSTALL_APT:-sudo procps git}"
 NPM_PACKAGES="${SELFINSTALL_NPM:-}"
@@ -41,7 +50,7 @@ if [ "${SELFINSTALL_SKIP:-}" = "1" ]; then
   exit 0
 fi
 
-SIG=$(printf '%s|%s|%s' "$APT_PACKAGES" "$NPM_PACKAGES" "$NPM_PREFIX_DIR" | sha256sum | cut -c1-16)
+SIG=$(printf '%s|%s|%s|%s' "$APT_PACKAGES" "$NPM_PACKAGES" "$NPM_PREFIX_DIR" "${SELFINSTALL_DESKTOP:-auto}" | sha256sum | cut -c1-16)
 MARKER="/tmp/.opencweb-selfinstalled-$SIG"
 if [ -f "$MARKER" ]; then
   log "sudah terpasang di instance ini (marker $MARKER), dilewati"
@@ -71,6 +80,21 @@ if [ -n "$NPM_PACKAGES" ]; then
   # shellcheck disable=SC2086
   npm install --prefix "$NPM_PREFIX_DIR" --omit=dev $NPM_PACKAGES
 fi
+
+# --- Desktop: XFCE + KasmVNC + Chrome + Playwright (rute /xfce) ---
+# Xray/OpenCode tidak disentuh di sini (baked di image, lihat header).
+case "${SELFINSTALL_DESKTOP:-auto}" in
+  1)
+    log "SELFINSTALL_DESKTOP=1: install desktop stack saat boot"
+    sh "$ROOT_DIR/scripts/install-desktop.sh"
+    ;;
+  0)
+    log "desktop nonaktif (SELFINSTALL_DESKTOP=0)"
+    ;;
+  *)
+    log "desktop mode auto: install malas saat /xfce pertama kali diakses setelah autentikasi"
+    ;;
+esac
 
 touch "$MARKER"
 log "selesai"

@@ -17,6 +17,9 @@ opencweb/
 ├── scripts/copy-opencode-db.mjs  ← refresh snapshot DB dari OpenCode yang jalan
 ├── scripts/entrypoint.sh         ← wrapper boot: self-install lalu exec node
 ├── scripts/selfinstall.sh        ← install apt/npm tambahan tiap cold start
+├── scripts/install-desktop.sh    ← install XFCE/KasmVNC/Chrome/Playwright (runtime)
+├── scripts/xfce-start.sh         ← starter sesi KasmVNC user kasm
+├── xfce/                         ← config KasmVNC + xstartup XFCE untuk install-desktop
 ├── Dockerfile              ← build production (multi-stage, dist/server.js);
 │                             base image dipin digest, menyertakan Xray-core (tanpa GUI)
 ├── package.json / package-lock.json
@@ -83,6 +86,9 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `SELFINSTALL_APT` | `sudo procps git` | Paket apt yang diinstall entrypoint saat boot instance (cold start) |
 | `SELFINSTALL_NPM` | *(kosong)* | Paket npm tambahan (mis. `cli@1.2.3`) yang diinstall ke `/workspace/selfinstall` saat boot |
 | `SELFINSTALL_SKIP` | *(kosong)* | `1` = lewati self-install boot sepenuhnya |
+| `SELFINSTALL_DESKTOP` | `auto` | Desktop `/xfce`: `1` = install saat boot, `auto` = install malas saat pertama diakses, `0` = nonaktif |
+| `KASMVNC_PORT` | `6901` | Port internal KasmVNC (loopback saja; publik hanya lewat `/xfce`) |
+| `PLAYWRIGHT_VERSION` | `1.66.1` | Versi npm `playwright` yang diinstall `install-desktop.sh` |
 
 ## Menjalankan dengan Docker
 
@@ -147,6 +153,40 @@ dari tab **Ports** Codespace (port 3000).
 Stop/delete Codespace setelah selesai supaya tidak boros menit.
 Catatan: sandbox agent pada umumnya tidak bisa menjalankan daemon Docker,
 sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
+
+## Desktop XFCE di `/xfce`
+
+Desktop XFCE (via KasmVNC) tersedia di rute **`/xfce`** — stack-nya
+(XFCE, KasmVNC, Chrome, Playwright) **diinstall saat runtime** oleh
+`scripts/install-desktop.sh`, bukan dibakar ke image. Xray dan OpenCode
+sengaja tidak termasuk pola ini: keduanya tetap baked ke image saat
+docker build dan tidak pernah diinstall ulang oleh self-install.
+
+- **Pemicu**: default `SELFINSTALL_DESKTOP=auto` — kunjungan pertama ke
+  `/xfce` (setelah Basic Auth) menjalankan install sekali per instance;
+  selama proses berlangsung rute menjawab `503` dan progresnya bisa
+  dipantau di `GET /api/xfce/status`. `SELFINSTALL_DESKTOP=1` memasang
+  stack ini saat boot instance. `SELFINSTALL_DESKTOP=0` menonaktifkan
+  desktop sepenuhnya.
+- **Login**: rute `/xfce` meminta Basic Auth yang sama dengan OpenCode,
+  dan password KasmVNC user `kasm` **sama persis** dengan
+  `OPENCODE_PASSWORD` (gateway membuatnya lewat stdin `kasmvncpasswd`
+  tiap desktop distart — tidak disimpan plaintext di env/file).
+  KasmVNC sendiri hanya listen di `127.0.0.1:<KASMVNC_PORT>`; publik
+  hanya bisa masuk lewat rute gateway `/xfce`.
+- **Isi stack**: `xfce4` + `xfce4-taskmanager` + `xfce4-terminal` +
+  `dbus-x11`, KasmVNC `.deb` resmi (versi + SHA-256 dipatok di script),
+  Google Chrome `.deb` resmi di amd64 (Debian `chromium` di arm64), dan
+  npm `playwright` + browser Chromium-nya
+  (`PLAYWRIGHT_BROWSERS_PATH`, default `/workspace/selfinstall/ms-playwright`).
+- ⚠️ **Kebutuhan sumber daya**: total unduhan stack ini orde >1 GB dan
+  sesi XFCE+Chrome itu berat. Spesifikasi instance Manus Autoscale/
+  Reserved (1 vCPU, 512 MB RAM, filesystem runtime in-memory) hampir
+  pasti tidak mencukupi — install di sana berisiko gagal/OOM dan
+  menembus batas startup. Perlakuannya: kegagalan install hanya dicatat
+  di log dan rute tetap `503` (gateway tidak ikut mati). Desktop ini
+  realistis di Docker host mesin sendiri, VPS, atau Cloud Run dengan
+  memori yang memadai.
 
 ## Test build Dockerfile
 
@@ -308,7 +348,9 @@ lewat shell/coding agent. Perlindungannya adalah password yang kuat dan
 acak, TLS yang diterminasi platform di depan gateway,
 `XRAY_BLOCK_PRIVATE=true`, dan UUID Xray yang disimpan `0600` atau
 dipin lewat secret env — bukan batasan user di dalam container.
-KasmVNC, XFCE, dan Firefox tidak disertakan.
+Desktop XFCE/KasmVNC tersedia sebagai install runtime opsional di
+`/xfce` (bukan baked — lihat bagian Desktop XFCE); Firefox tidak
+disertakan, browser desktopnya Chrome/Chromium.
 
 ## Keamanan
 
