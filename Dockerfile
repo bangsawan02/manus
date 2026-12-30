@@ -20,7 +20,9 @@ ENV NODE_ENV=production \
     XRAY_WS_PATH=/xray \
     XRAY_TRANSPORT=ws \
     XRAY_BLOCK_PRIVATE=true \
-    XRAY_BIN=/usr/local/bin/xray
+    XRAY_BIN=/usr/local/bin/xray \
+    SELFINSTALL_APT="sudo procps git" \
+    SELFINSTALL_NPM=""
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -54,6 +56,18 @@ RUN set -eux; \
 
 RUN mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode \
     && chown -R node:node /workspace
+
+# --- Boot-time self-install (runtime, BUKAN saat build) ---
+# Script hanya DISALIN ke image di sini — tidak dijalankan saat build,
+# jadi waktu publish/build tidak bertambah berarti. Eksekusinya terjadi
+# di entrypoint setiap instance baru lahir (cold start), lalu
+# `exec node dist/server.js` mengambil alih sebagai PID 1.
+# COPY ditaruh paling akhir (setelah semua RUN berat) supaya edit script
+# tidak membatalkan cache layer npm ci / download Xray.
+# Container SENGAJA tetap root: self-install apt saat boot membutuhkan
+# root. Lihat bagian "Root container" di README.md untuk konsekuensinya.
+COPY scripts/entrypoint.sh scripts/selfinstall.sh ./scripts/
+RUN chmod +x scripts/entrypoint.sh scripts/selfinstall.sh
 USER root
 EXPOSE 3000
-ENTRYPOINT ["node", "dist/server.js"]
+ENTRYPOINT ["sh", "scripts/entrypoint.sh"]

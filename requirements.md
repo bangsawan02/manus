@@ -10,8 +10,11 @@ DB OpenCode disimpan persisten di folder `data/` workspace project
 (`OPENCODE_DATA_HOME`), bukan di `$HOME` kontainer, supaya sesi dan riwayat
 tidak hilang selama workspace dipertahankan.
 
-Kontainer menjalankan Xray langsung sebagai user non-root `node` (tanpa
-Proot/rootfs terpisah); KasmVNC, XFCE, dan Firefox tidak disertakan.
+Kontainer SENGAJA menjalankan gateway, OpenCode, dan Xray sebagai root
+di dalam namespace container (tanpa Proot/rootfs terpisah); KasmVNC,
+XFCE, dan Firefox tidak disertakan. Root dibutuhkan agar boot-time
+self-install bisa memasang tool tambahan via apt di setiap instance
+baru.
 
 Gateway juga menjalankan Xray-core (VLESS; transport WebSocket default,
 XHTTP sebagai opsi) sebagai proxy keluar
@@ -28,7 +31,10 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
   dari git dan build context Docker.
 - Konfigurasi visibilitas situs saat ini `public`; OpenCode tetap meminta
   Basic Auth.
-- Container berjalan sebagai user non-root `node` untuk gateway dan Xray.
+- Container berjalan sebagai root untuk gateway, OpenCode, dan Xray
+  (keputusan sadar, lihat di atas): pemegang `OPENCODE_PASSWORD` pada
+  praktiknya punya akses root di dalam container, jadi password harus
+  kuat dan acak.
 - Secara default outbound Xray memblokir IP privat/loopback/link-local
   (`XRAY_BLOCK_PRIVATE=true`) agar proxy tidak bisa dipakai memindai
   layanan internal.
@@ -44,7 +50,7 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
    `ALL`) dan didahulukan atas proxy upstream.
 5. DB OpenCode berada di `data/opencode/opencode.db` dan bisa di-refresh dari
    instance yang berjalan lewat `scripts/copy-opencode-db.mjs`.
-6. Container berjalan sebagai `node` non-root; Xray dijalankan langsung
+6. Container berjalan sebagai root (disengaja); Xray dijalankan langsung
    (tanpa wrapper Proot).
 7. Xray VLESS mendengarkan internal dan hanya bisa dijangkau publik lewat
    rute `/xray` (upgrade WebSocket pada mode `ws`, stream HTTP pada mode
@@ -53,3 +59,11 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
    `GET /api/xray/share` mengembalikan JSON dengan Basic Auth OpenCode.
 8. Deployment tetap menggunakan kontrak Docker (`EXPOSE 3000`, healthcheck
    `/readyz`) dan keterbatasan filesystem dijelaskan.
+9. Entrypoint menjalankan self-install yang idempotent di awal setiap
+   instance: cold restart memasang ulang tool tambahan dari daftar env
+   (`SELFINSTALL_APT`/`SELFINSTALL_NPM`), kegagalan install tidak
+   menggagalkan startup gateway, dan publish/build tidak menjalankan
+   install tersebut (script hanya di-COPY ke image).
+10. Xray yang crash di-respawn gateway dengan backoff (2s → maks 30s,
+    direset setelah bertahan >60s); UUID stabil antar cold restart hanya
+    bila `XRAY_UUID` dipin dari secret env platform.

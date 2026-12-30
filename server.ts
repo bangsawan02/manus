@@ -786,6 +786,9 @@ registerRoute("POST", "/api/echo", async (req, res) => {
 let opencode: ChildProcess;
 let xray: ChildProcess | undefined;
 let xrayRunning = false;
+// Backoff respawn Xray: mulai 2 detik, digandakan tiap crash beruntun
+// sampai maksimum 30 detik; direset begitu satu proses bertahan >60s.
+let xrayRestartDelayMs = 2000;
 let server: http.Server;
 let stopping = false;
 
@@ -828,8 +831,18 @@ function startXray(): void {
   });
   xray.once("exit", (code, signal) => {
     xrayRunning = false;
-    if (!stopping) console.error(`XRAY: proses keluar (code=${code}, signal=${signal}). Gateway tetap jalan; rute /xray akan 502.`);
+    if (stopping) return;
+    const delay = xrayRestartDelayMs;
+    xrayRestartDelayMs = Math.min(xrayRestartDelayMs * 2, 30000);
+    console.error(
+      `XRAY: proses keluar (code=${code}, signal=${signal}). Restart dalam ${delay} ms (backoff, maks 30000 ms)...`,
+    );
+    setTimeout(startXray, delay);
   });
+  // Proses yang bertahan >60s dianggap sehat: kembalikan backoff ke awal.
+  setTimeout(() => {
+    if (xrayRunning) xrayRestartDelayMs = 2000;
+  }, 60000).unref();
 }
 
 function main(): void {

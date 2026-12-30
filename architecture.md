@@ -47,7 +47,7 @@ tidak membuka koneksi proxy. Catatan upstream: Xray
 v26.x memberi warning transpor WebSocket deprecated (disarankan XHTTP),
 tetapi VLESS-WS di versi terpaut ini tetap berfungsi dan terverifikasi.
 
-OpenCode berjalan sebagai pengguna non-root dengan
+OpenCode berjalan sebagai proses root di dalam container namespace dengan
 `serve --hostname 127.0.0.1 --port <OPENCODE_PORT>` dan secret runtime
 `OPENCODE_PASSWORD`. Gateway tidak pernah mencatat kredensial.
 
@@ -64,15 +64,36 @@ saja bisa ketinggalan transaksi yang masih di `-wal`. Hasil snapshot adalah
 satu file utuh yang ter-checkpoint. Folder `data/` di-exclude dari git dan
 dari build context Docker karena berisi riwayat sesi.
 
-## Non-root runtime
-Gateway dan Xray sama-sama berjalan langsung sebagai user `node` non-root —
-tidak ada lagi wrapper Proot maupun rootfs terpisah di image. Transport
-Xray dapat dipilih lewat `XRAY_TRANSPORT` (`ws` default, atau `xhttp`):
-config inbound, share-link, dan routing HTTP gateway di path `/xray`
-mengikuti pilihan itu. Secara default routing Xray memblokir IP
+## Root runtime dan boot-time self-install
+Gateway, OpenCode, dan Xray sama-sama berjalan sebagai root di dalam
+container (`USER root` di Dockerfile) — disengaja, bukan kelalaian:
+entrypoint membutuhkan root untuk `apt-get` saat boot, dan gateway
+men-spawn kedua child process secara langsung tanpa wrapper Proot
+maupun rootfs terpisah. Konsekuensinya, pemegang `OPENCODE_PASSWORD`
+pada praktiknya punya akses root di dalam container; password yang
+kuat dan acak adalah kontrol utamanya.
+Transport Xray dapat dipilih lewat `XRAY_TRANSPORT` (`ws` default, atau
+`xhttp`): config inbound, share-link, dan routing HTTP gateway di path
+`/xray` mengikuti pilihan itu. Secara default routing Xray memblokir IP
 privat/loopback/link-local ke outbound `blackhole`
 (`XRAY_BLOCK_PRIVATE=true`; matikan hanya bila akses LAN disengaja).
+Proses Xray yang keluar/crash di-respawn gateway dengan backoff
+(2 detik, digandakan sampai maks 30 detik, direset setelah bertahan
+>60 detik); saat shutdown yang disengaja respawn dimatikan.
 KasmVNC, XFCE, dan Firefox tidak disertakan.
+
+Entrypoint runtime adalah `sh scripts/entrypoint.sh`: script itu
+menjalankan `scripts/selfinstall.sh` sekali di awal setiap instance
+lalu `exec node dist/server.js`. Self-install bersifat idempotent per
+instance (marker `/tmp/.opencweb-selfinstalled-<hash>`), daftarnya
+diatur env `SELFINSTALL_APT`/`SELFINSTALL_NPM`, dan kegagalannya tidak
+menggagalkan startup gateway. Script hanya di-COPY ke image pada layer
+terakhir Dockerfile — tidak dijalankan saat build — sehingga waktu
+publish praktis tidak bertambah; biayanya muncul di cold start pertama
+dan wajib muat di dalam batas startup platform (Cloud Run mengharuskan
+app listen di `$PORT` dalam 4 menit). Dependency utama aplikasi tidak
+pernah diinstall di sini: `npm ci` di Dockerfile-lah yang memasangnya
+ke image saat build.
 
 ## Build
 Docker multi-stage: stage build menjalankan `npm ci` + `tsc`, stage runtime
@@ -82,7 +103,9 @@ Setelah `npm ci` runtime, paket platform `@opencode/cli-*` yang tidak
 terpakai (varian arsitektur/libc lain) dihapus — binary yang jalan sudah
 disalin postinstall ke `cli/bin/` — lalu `opencode --version` dijalankan
 sebagai bukti pengepasan itu aman. Entrypoint runtime adalah
-`node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
+`sh scripts/entrypoint.sh` (disalin di layer terakhir runtime stage)
+yang menjalankan self-install per instance lalu
+`exec node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
 npm start` dengan environment yang sama.
 
 ## Deployment dan persistensi
@@ -100,4 +123,9 @@ Xray (401 tanpa auth, link dengan auth), handshake WebSocket ke Xray
 melalui gateway, config transport `xhttp` dan routing block-private (keduanya
 lolos `xray run -test` pada binary v26.12.22 asli), serta pengepasan paket
 `@opencode/cli-*` dibuktikan dengan `opencode --version` tetap jalan.
+Perubahan self-install/respawn diverifikasi dengan `sh -n` kedua script,
+uji jalan `scripts/selfinstall.sh` di sandbox container (run pertama
+memasang `sudo`/`procps`/`git` dalam hitungan detik, run kedua no-op via
+marker, dan `sudo`/`ps`/`free`/`uptime`/`git` terverifikasi ada), serta
+`tsc --noEmit` dan `npm run build` yang bersih.
 Build Docker diuji terpisah di host dengan Docker.

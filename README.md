@@ -15,6 +15,8 @@ opencweb/
 ├── server.ts               ← GATEWAY: spawn OpenCode + proxy + rute custom
 │                               (+ Xray VLESS di /xray)
 ├── scripts/copy-opencode-db.mjs  ← refresh snapshot DB dari OpenCode yang jalan
+├── scripts/entrypoint.sh         ← wrapper boot: self-install lalu exec node
+├── scripts/selfinstall.sh        ← install apt/npm tambahan tiap cold start
 ├── Dockerfile              ← build production (multi-stage, dist/server.js);
 │                             base image dipin digest, menyertakan Xray-core (tanpa GUI)
 ├── package.json / package-lock.json
@@ -70,7 +72,7 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `OPENCODE_DATA_HOME` | `<project>/data` | Rumah DB: `<ini>/opencode/opencode.db` |
 | `OPENCODE_CONFIG_HOME` | `<data>/config` | Rumah config OpenCode |
 | `NODE_ENV` | — | `production` mengunci password fallback |
-| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS (langsung sebagai user `node`, tanpa Proot) |
+| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS langsung sebagai proses container (root, tanpa Proot) |
 | `XRAY_PORT` / `XRAY_WS_PATH` | `10000` / `/xray` | Listen internal + path transport Xray |
 | `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
@@ -78,6 +80,9 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `PUBLIC_HOST` | *(dari request)* | Host publik share-link; kosong = diturunkan dari `Host`/`X-Forwarded-Host` (publish Manus), env tetap menang bila diisi |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
 | `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
+| `SELFINSTALL_APT` | `sudo procps git` | Paket apt yang diinstall entrypoint saat boot instance (cold start) |
+| `SELFINSTALL_NPM` | *(kosong)* | Paket npm tambahan (mis. `cli@1.2.3`) yang diinstall ke `/workspace/selfinstall` saat boot |
+| `SELFINSTALL_SKIP` | *(kosong)* | `1` = lewati self-install boot sepenuhnya |
 
 ## Menjalankan dengan Docker
 
@@ -96,6 +101,35 @@ curl http://localhost:3000/readyz   # -> ok
 Di Docker, `OPENCODE_DATA_HOME=/workspace/data` (volume) sehingga DB persisten
 di luar image. Folder `data/` lokal sengaja di-exclude dari build context
 (`.dockerignore`) — snapshot DB di workspace **tidak** ikut ter-build ke image.
+
+## Self-install saat boot (cold start)
+
+Entrypoint image adalah `scripts/entrypoint.sh`: ia menjalankan
+`scripts/selfinstall.sh` **sekali di awal setiap instance**, lalu
+`exec node dist/server.js` (gateway tetap PID 1 dan menerima SIGTERM
+langsung).
+
+- Publish/build tidak menjalankan install ini — script hanya di-COPY ke
+  image (di layer terakhir Dockerfile, setelah semua `RUN` berat), jadi
+  waktu publish praktis tidak bertambah. Yang bertambah adalah cold
+  start pertama (untuk paket apt default kira-kira puluhan detik),
+  masih jauh di bawah batas startup platform (Cloud Run: 4 menit sampai
+  app listen di `$PORT`).
+- Isi install diatur env: `SELFINSTALL_APT` (default `sudo procps git`),
+  `SELFINSTALL_NPM` (default kosong), `SELFINSTALL_SKIP=1` untuk melewati
+  sepenuhnya. Install npm bila diisi masuk ke `/workspace/selfinstall`
+  dan binary-nya ditambahkan ke `PATH` sebelum gateway start.
+- Idempotent per instance lewat marker
+  `/tmp/.opencweb-selfinstalled-<hash daftar paket>`. Instance mati →
+  marker dan hasil install hilang (filesystem ephemeral) → cold start
+  berikutnya mengulang otomatis dari daftar yang sama.
+- Kegagalan install hanya dicatat sebagai peringatan di log; gateway
+  tetap start.
+- Dependency utama (`@opencode/cli`, `http-proxy`) **tidak** diinstall di
+  sini — sudah baked ke image saat docker build (`npm ci` di Dockerfile).
+  Jangan jalankan `npm ci` penuh saat boot: lambat, butuh network, dan
+  berisiko menembus batas startup. Yang diinstall di sini hanya tool
+  tambahan yang memang tidak ada di base image.
 
 ## Test build Dockerfile di GitHub Codespaces
 
@@ -232,8 +266,19 @@ path yang sama tetap diteruskan ke Xray.
 
 Prasyarat platform publish: rute tersebut harus meneruskan upgrade
 WebSocket ke container (UI OpenCode sendiri juga membutuhkannya).
-UUID bisa dipatok sendiri lewat env `XRAY_UUID=<uuid4>`; kalau kosong,
-UUID digenerate sekali dan disimpan di `data/xray/uuid` (0600).
+UUID bisa — dan untuk share-link yang stabil **harus** — dipatok lewat env
+`XRAY_UUID=<uuid4>` dari secret environment platform hosting (jangan di
+Dockerfile, jangan di git). Kalau kosong, UUID digenerate di
+`data/xray/uuid` (0600) milik instance itu: di hosting ephemeral
+(Autoscale Manus/Cloud Run) file tersebut hilang saat instance mati,
+sehingga UUID **berganti tiap cold start** dan juga bisa berbeda antar
+instance yang berjalan bersamaan. `config.json` sendiri tidak perlu
+dipersist — gateway me-regenerate-nya tiap boot dari UUID + env yang
+sama. Proses Xray yang crash otomatis di-respawn gateway dengan backoff
+(mulai 2 detik, digandakan sampai maks 30 detik; direset setelah satu
+proses bertahan >60 detik). Untuk koneksi yang persisten, hosting
+Autoscale tidak direkomendasikan (instance spin-down saat idle memutus
+WebSocket) — pakai mode Reserved/min-instance di platform hosting.
 Catatan: Xray v26 memberi warning bahwa transpor WebSocket mulai
 deprecated (disarankan migrasi XHTTP) — untuk versi terpaut ini VLESS-WS
 tetap bekerja dan sudah terverifikasi. Bila client/platform-mu sudah
@@ -248,17 +293,31 @@ sehingga pemegang UUID tidak bisa memakai server ini untuk memindai
 layanan internal. Set `XRAY_BLOCK_PRIVATE=false` hanya bila akses LAN
 memang disengaja.
 
-## Non-root container
+## Root container (by design)
 
-Container berjalan sebagai user `node` non-root, dan Xray kini dijalankan
-langsung sebagai user tersebut (tanpa Proot, tanpa rootfs terpisah).
+Container **sengaja berjalan sebagai root** (`USER root` di Dockerfile):
+gateway, OpenCode, dan Xray adalah proses root di dalam container
+namespace. Ini keputusan praktis, bukan kelalaian:
+
+- Boot-time self-install (`scripts/selfinstall.sh`) membutuhkan root
+  untuk `apt-get` saat instance baru lahir.
+- Gateway men-spawn OpenCode dan Xray sebagai child process langsung
+  (tanpa Proot, tanpa rootfs terpisah).
+
+Konsekuensinya harus disadari: siapa pun yang memegang
+`OPENCODE_PASSWORD` pada praktiknya punya akses root di dalam container
+lewat shell/coding agent. Perlindungannya adalah password yang kuat dan
+acak, TLS yang diterminasi platform di depan gateway,
+`XRAY_BLOCK_PRIVATE=true`, dan UUID Xray yang disimpan `0600` atau
+dipin lewat secret env — bukan batasan user di dalam container.
 KasmVNC, XFCE, dan Firefox tidak disertakan.
 
 ## Keamanan
 
 - Situs `public` ≠ tanpa auth: OpenCode tetap meminta Basic Auth
   (`opencode` + `OPENCODE_PASSWORD`). Siapa pun yang tahu password bisa memakai
-  shell/coding agent — pakai password yang kuat dan acak.
+  shell/coding agent (dan pada praktiknya root di dalam container — lihat
+  bagian Root container) — pakai password yang kuat dan acak.
 - Gateway bicara HTTP polos; terminasi TLS diasumsikan dilakukan platform
   hosting/reverse proxy di depannya.
 - Credential tidak dicetak ke log oleh gateway.
