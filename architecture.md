@@ -61,16 +61,24 @@ saja bisa ketinggalan transaksi yang masih di `-wal`. Hasil snapshot adalah
 satu file utuh yang ter-checkpoint. Folder `data/` di-exclude dari git dan
 dari build context Docker karena berisi riwayat sesi.
 
-## Proot dan non-root runtime
-Image production memasang Proot `5.1.0-1.3`. Gateway berjalan sebagai user
-`node`; Xray dijalankan melalui `proot -r / -0` untuk mempertahankan pola
-rootless tanpa rootfs Debian terpisah. `-0` hanya memetakan identitas root di
-userland Proot dan tidak memberi hak root host/container. KasmVNC, XFCE, dan
-Firefox tidak disertakan.
+## Non-root runtime
+Gateway dan Xray sama-sama berjalan langsung sebagai user `node` non-root —
+tidak ada lagi wrapper Proot maupun rootfs terpisah di image. Transport
+Xray dapat dipilih lewat `XRAY_TRANSPORT` (`ws` default, atau `xhttp`):
+config inbound, share-link, dan routing HTTP gateway di path `/xray`
+mengikuti pilihan itu. Secara default routing Xray memblokir IP
+privat/loopback/link-local ke outbound `blackhole`
+(`XRAY_BLOCK_PRIVATE=true`; matikan hanya bila akses LAN disengaja).
+KasmVNC, XFCE, dan Firefox tidak disertakan.
 
 ## Build
 Docker multi-stage: stage build menjalankan `npm ci` + `tsc`, stage runtime
-hanya `npm ci --omit=dev` + hasil `dist/`. Entrypoint runtime adalah
+hanya `npm ci --omit=dev` + hasil `dist/`. Base image dipin dengan digest
+(`mirror.gcr.io/library/node:22-bookworm-slim@sha256:...`) di kedua stage.
+Setelah `npm ci` runtime, paket platform `@opencode/cli-*` yang tidak
+terpakai (varian arsitektur/libc lain) dihapus — binary yang jalan sudah
+disalin postinstall ke `cli/bin/` — lalu `opencode --version` dijalankan
+sebagai bukti pengepasan itu aman. Entrypoint runtime adalah
 `node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
 npm start` dengan environment yang sama.
 
@@ -82,9 +90,11 @@ Yang persisten hanyalah apa yang di-mount ke `/workspace` (termasuk
 dengan Basic Auth; perubahan rute memerlukan rebuild/redeploy image.
 
 ## Verifikasi yang dilakukan
-Sintaks TypeScript tercompile bersih (`tsc --noEmit` + build), `sh -n` untuk
-`xray-proot.sh`, SHA-256 Xray dicocokkan dengan digest resmi GitHub
-Releases, dan gateway diuji lokal di port alternatif: rute custom, proksi
-upstream terauntentikasi, share-link Xray (401 tanpa auth, link dengan auth),
-serta handshake WebSocket ke Xray melalui gateway (config lolos
-`xray run -test`). Build Docker diuji terpisah di host dengan Docker.
+Sintaks TypeScript tercompile bersih (`tsc --noEmit` + build), SHA-256 Xray
+dicocokkan dengan digest resmi GitHub Releases, dan gateway diuji lokal di
+port alternatif: rute custom, proksi upstream terauntentikasi, share-link
+Xray (401 tanpa auth, link dengan auth), handshake WebSocket ke Xray
+melalui gateway, config transport `xhttp` dan routing block-private (keduanya
+lolos `xray run -test` pada binary v26.12.22 asli), serta pengepasan paket
+`@opencode/cli-*` dibuktikan dengan `opencode --version` tetap jalan.
+Build Docker diuji terpisah di host dengan Docker.

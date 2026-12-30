@@ -16,8 +16,7 @@ opencweb/
 │                               (+ Xray VLESS di /xray)
 ├── scripts/copy-opencode-db.mjs  ← refresh snapshot DB dari OpenCode yang jalan
 ├── Dockerfile              ← build production (multi-stage, dist/server.js);
-│                             menyertakan Xray-core dan Proot (tanpa GUI)
-├── xray-proot.sh           ← menjalankan Xray lewat Proot tanpa hak root host
+│                             base image dipin digest, menyertakan Xray-core (tanpa GUI)
 ├── package.json / package-lock.json
 ├── tsconfig.json
 ├── requirements.md
@@ -71,8 +70,10 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `OPENCODE_DATA_HOME` | `<project>/data` | Rumah DB: `<ini>/opencode/opencode.db` |
 | `OPENCODE_CONFIG_HOME` | `<data>/config` | Rumah config OpenCode |
 | `NODE_ENV` | — | `production` mengunci password fallback |
-| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS-WS melalui Proot di Docker |
-| `XRAY_PORT` / `XRAY_WS_PATH` | `10000` / `/xray` | Listen internal + path WS Xray |
+| `XRAY_ENABLED` | `false` (Docker: `true`) | Spawn Xray VLESS (langsung sebagai user `node`, tanpa Proot) |
+| `XRAY_PORT` / `XRAY_WS_PATH` | `10000` / `/xray` | Listen internal + path transport Xray |
+| `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
+| `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
 | `PUBLIC_HOST` | — | Host publik untuk share-link NekoBox |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
@@ -230,14 +231,23 @@ UUID bisa dipatok sendiri lewat env `XRAY_UUID=<uuid4>`; kalau kosong,
 UUID digenerate sekali dan disimpan di `data/xray/uuid` (0600).
 Catatan: Xray v26 memberi warning bahwa transpor WebSocket mulai
 deprecated (disarankan migrasi XHTTP) — untuk versi terpaut ini VLESS-WS
-tetap bekerja dan sudah terverifikasi.
+tetap bekerja dan sudah terverifikasi. Bila client/platform-mu sudah
+mendukung XHTTP, set `XRAY_TRANSPORT=xhttp`: config, share-link
+(`type=xhttp&mode=auto`), dan routing gateway HTTP di path yang sama ikut
+berpindah; mode ini tidak memakai halaman teks di `GET /xray` (share-link
+tetap tersedia di `GET /api/xray/share`).
 
-## Proot dan non-root container
+Secara default (`XRAY_BLOCK_PRIVATE=true`) outbound Xray memblokir tujuan
+IP privat/loopback/link-local lewat routing rule ke outbound `blackhole`,
+sehingga pemegang UUID tidak bisa memakai server ini untuk memindai
+layanan internal. Set `XRAY_BLOCK_PRIVATE=false` hanya bila akses LAN
+memang disengaja.
 
-Container tetap berjalan sebagai user `node` non-root. Di Docker, Xray
-dijalankan melalui `proot -0`; ini hanya emulasi root di proses userland,
-bukan hak root host/container. Rootfs Debian terpisah tidak dibuat. KasmVNC,
-XFCE, dan Firefox tidak disertakan.
+## Non-root container
+
+Container berjalan sebagai user `node` non-root, dan Xray kini dijalankan
+langsung sebagai user tersebut (tanpa Proot, tanpa rootfs terpisah).
+KasmVNC, XFCE, dan Firefox tidak disertakan.
 
 ## Keamanan
 

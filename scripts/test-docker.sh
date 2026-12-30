@@ -15,7 +15,7 @@ D() {
   fi
 }
 
-echo "=== [1/4] Docker build (gateway + Xray via rootless proot) ==="
+echo "=== [1/4] Docker build (gateway + Xray) ==="
 date
 D build -t opencweb:test .
 echo "=== Build selesai: $(date) ==="
@@ -52,7 +52,7 @@ echo "--- /api/xray/status ---"
 xray_status=$(curl -fs http://127.0.0.1:3000/api/xray/status)
 echo "$xray_status"
 if [[ "$xray_status" != *'"running":true'* ]]; then
-  echo "GAGAL: Xray tidak berjalan melalui Proot. Log:"
+  echo "GAGAL: Xray tidak berjalan. Log:"
   D logs opencweb-test
   exit 1
 fi

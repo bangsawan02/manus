@@ -68,6 +68,10 @@ function envFlag(name: string): boolean {
 const xrayEnabled = envFlag("XRAY_ENABLED");
 const xrayPort = validPort(process.env.XRAY_PORT, 10000);
 const xrayWsPath = process.env.XRAY_WS_PATH || "/xray";
+// Transport: "ws" (default, kompatibel luas) atau "xhttp" (transport baru Xray).
+const xrayTransport = (process.env.XRAY_TRANSPORT || "ws").toLowerCase() === "xhttp" ? "xhttp" : "ws";
+// Blokir tujuan IP privat dari outbound Xray (anti-SSRF lewat proxy sendiri).
+const xrayBlockPrivate = (process.env.XRAY_BLOCK_PRIVATE || "true").toLowerCase() !== "false";
 const xrayDir = path.join(dataHome, "xray");
 const xrayConfigPath = path.join(xrayDir, "config.json");
 const xrayUuidFile = path.join(xrayDir, "uuid");
@@ -508,14 +512,47 @@ function writeXrayConfig(): string {
           clients: [{ id: uuid, level: 0, email: "opencweb@local" }],
           decryption: "none",
         },
-        streamSettings: {
-          network: "ws",
-          security: "none",
-          wsSettings: { acceptProxyProtocol: false, path: xrayWsPath },
-        },
+        streamSettings:
+          xrayTransport === "xhttp"
+            ? {
+                network: "xhttp",
+                security: "none",
+                xhttpSettings: { path: xrayWsPath },
+              }
+            : {
+                network: "ws",
+                security: "none",
+                wsSettings: { acceptProxyProtocol: false, path: xrayWsPath },
+              },
       },
     ],
-    outbounds: [{ protocol: "freedom" }],
+    routing: xrayBlockPrivate
+      ? {
+          // IPIfNonMatch: resolve dulu agar rule IP kena juga untuk nama domain.
+          domainStrategy: "IPIfNonMatch",
+          rules: [
+            {
+              type: "field",
+              ip: [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+              ],
+              outboundTag: "blocked",
+            },
+          ],
+        }
+      : undefined,
+    outbounds: [
+      { tag: "direct", protocol: "freedom" },
+      ...(xrayBlockPrivate ? [{ tag: "blocked", protocol: "blackhole" }] : []),
+    ],
   };
   fs.writeFileSync(xrayConfigPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
   return uuid;
@@ -526,6 +563,8 @@ function xrayStatus(): Record<string, unknown> {
     enabled: xrayEnabled,
     running: xrayRunning,
     listen: `127.0.0.1:${xrayPort}`,
+    transport: xrayTransport,
+    blockPrivate: xrayBlockPrivate,
     wsPath: xrayWsPath,
     binary: xrayBinary(),
     binaryExists: fs.existsSync(xrayBinary()),
@@ -545,9 +584,10 @@ function xrayShareLink(): Record<string, unknown> {
   const uuid = xrayUuid();
   const params = new URLSearchParams({
     encryption: "none",
-    type: "ws",
+    type: xrayTransport,
     path: xrayWsPath,
   });
+  if (xrayTransport === "xhttp") params.set("mode", "auto");
   if (publicTls) {
     params.set("security", "tls");
     params.set("sni", publicHost);
@@ -563,7 +603,7 @@ function xrayShareLink(): Record<string, unknown> {
       port: xrayPublicPort,
       uuid,
       encryption: "none",
-      transport: "ws",
+      transport: xrayTransport,
       wsPath: xrayWsPath,
       tls: publicTls,
       sni: publicTls ? publicHost : "",
@@ -738,7 +778,7 @@ function startXray(): void {
   const uuid = writeXrayConfig();
   xray = spawn(bin, ["run", "-config", xrayConfigPath], { stdio: ["ignore", "inherit", "inherit"] });
   xrayRunning = true;
-  console.log(`XRAY: VLESS-WS 127.0.0.1:${xrayPort}${xrayWsPath} (uuid ${uuid.slice(0, 8)}..., detail di ${xrayConfigPath})`);
+  console.log(`XRAY: VLESS-${xrayTransport.toUpperCase()} 127.0.0.1:${xrayPort}${xrayWsPath} blockPrivate=${xrayBlockPrivate} (uuid ${uuid.slice(0, 8)}..., detail di ${xrayConfigPath})`);
   xray.once("error", (error) => {
     xrayRunning = false;
     console.error(`XRAY: gagal start: ${error.message}`);
@@ -811,6 +851,13 @@ function main(): void {
       query = url.searchParams;
     } catch {
       // pakai pathname mentah
+    }
+
+    // Mode XHTTP: stream HTTP Xray di path yang sama diteruskan apa adanya
+    // (bukan upgrade WebSocket, dan bukan halaman share-link).
+    if (xrayTransport === "xhttp" && pathname === xrayWsPath) {
+      xrayProxy.web(request, response);
+      return;
     }
 
     const method = (request.method || "GET").toUpperCase();

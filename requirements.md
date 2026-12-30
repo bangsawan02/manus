@@ -10,11 +10,11 @@ DB OpenCode disimpan persisten di folder `data/` workspace project
 (`OPENCODE_DATA_HOME`), bukan di `$HOME` kontainer, supaya sesi dan riwayat
 tidak hilang selama workspace dipertahankan.
 
-Kontainer menyertakan Proot untuk menjalankan Xray dalam mode userland
-rootless. Tidak ada rootfs Debian terpisah; KasmVNC, XFCE, dan Firefox tidak
-disertakan.
+Kontainer menjalankan Xray langsung sebagai user non-root `node` (tanpa
+Proot/rootfs terpisah); KasmVNC, XFCE, dan Firefox tidak disertakan.
 
-Gateway juga menjalankan Xray-core (VLESS + WebSocket) sebagai proxy keluar
+Gateway juga menjalankan Xray-core (VLESS; transport WebSocket default,
+XHTTP sebagai opsi) sebagai proxy keluar
 yang bisa dihubungkan dari client seperti NekoBox lewat rute `/xray`. UUID
 VLESS diset/ digenerate server-side dan hanya dibagikan lewat endpoint
 terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
@@ -28,8 +28,10 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
   dari git dan build context Docker.
 - Konfigurasi visibilitas situs saat ini `public`; OpenCode tetap meminta
   Basic Auth.
-- Container berjalan sebagai user non-root `node`; Proot hanya mengemulasi
-  identitas root untuk proses Xray dan tidak memberi hak root pada host.
+- Container berjalan sebagai user non-root `node` untuk gateway dan Xray.
+- Secara default outbound Xray memblokir IP privat/loopback/link-local
+  (`XRAY_BLOCK_PRIVATE=true`) agar proxy tidak bisa dipakai memindai
+  layanan internal.
 - Xray `.zip` diunduh via HTTPS dan diverifikasi dengan SHA-256 yang dipatok
   di Dockerfile.
 
@@ -42,11 +44,12 @@ terauntentikasi `GET /api/xray/share` atau `GET /xray` (teks `vless://`).
    `ALL`) dan didahulukan atas proxy upstream.
 5. DB OpenCode berada di `data/opencode/opencode.db` dan bisa di-refresh dari
    instance yang berjalan lewat `scripts/copy-opencode-db.mjs`.
-6. Container berjalan sebagai `node` non-root dan menjalankan Xray melalui
-   Proot tanpa memerlukan rootfs terpisah.
-7. Xray VLESS-WS mendengarkan internal dan hanya bisa dijangkau publik lewat
-   upgrade WebSocket ke rute `/xray`; HTTP GET `/xray` menampilkan URL VLESS
-   teks dengan `XRAY_PAGE_PASSWORD` (fallback ke `OPENCODE_PASSWORD`), dan
+6. Container berjalan sebagai `node` non-root; Xray dijalankan langsung
+   (tanpa wrapper Proot).
+7. Xray VLESS mendengarkan internal dan hanya bisa dijangkau publik lewat
+   rute `/xray` (upgrade WebSocket pada mode `ws`, stream HTTP pada mode
+   `xhttp`); HTTP GET `/xray` pada mode `ws` menampilkan URL VLESS teks
+   dengan `XRAY_PAGE_PASSWORD` (fallback ke `OPENCODE_PASSWORD`), dan
    `GET /api/xray/share` mengembalikan JSON dengan Basic Auth OpenCode.
 8. Deployment tetap menggunakan kontrak Docker (`EXPOSE 3000`, healthcheck
    `/readyz`) dan keterbatasan filesystem dijelaskan.

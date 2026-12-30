@@ -1,6 +1,6 @@
 
 # --- Stage 1: build gateway TypeScript (server.ts -> dist/server.js) ---
-FROM mirror.gcr.io/library/node:22-bookworm-slim AS build
+FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --include=dev
@@ -8,7 +8,7 @@ COPY tsconfig.json server.ts ./
 RUN npm run build
 
 # --- Stage 2: runtime ---
-FROM mirror.gcr.io/library/node:22-bookworm-slim
+FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 ENV NODE_ENV=production \
     PORT=3000 \
@@ -18,14 +18,18 @@ ENV NODE_ENV=production \
     XRAY_ENABLED=true \
     XRAY_PORT=10000 \
     XRAY_WS_PATH=/xray \
-    XRAY_BIN=/usr/local/bin/xray-proot
+    XRAY_TRANSPORT=ws \
+    XRAY_BLOCK_PRIVATE=true \
+    XRAY_BIN=/usr/local/bin/xray
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl proot=5.1.0-1.3 unzip \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/* \
-    && npm ci --omit=dev
+    && npm ci --omit=dev \
+    && rm -rf /app/node_modules/@opencode/cli-* \
+    && /app/node_modules/.bin/opencode --version
 
 COPY --from=build /app/dist ./dist
 
@@ -48,9 +52,7 @@ RUN set -eux; \
     rm -rf /tmp/xray.zip /tmp/xray; \
     xray version
 
-COPY xray-proot.sh /usr/local/bin/xray-proot
-RUN chmod 755 /usr/local/bin/xray-proot \
-    && mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode \
+RUN mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode \
     && chown -R node:node /workspace
 USER node
 EXPOSE 3000
