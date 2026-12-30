@@ -116,8 +116,11 @@ pengepasan itu aman. Stage runtime hanya menyalin `node_modules` hasil
 pangkasan + `dist/` dari stage build: **tidak ada `npm ci` di runtime
 stage, dan tidak ada `npm ci` saat cold start** — dependencies utama
 termasuk OpenCode baked ke image, sedangkan self-install runtime hanya
-untuk tool tambahan/desktop. Base image dipin dengan digest
-(`mirror.gcr.io/library/node:22-bookworm-slim@sha256:...`) di kedua stage.
+untuk tool tambahan/desktop. Base image adalah Ubuntu 22.04 (Jammy)
+terpin digest (`mirror.gcr.io/library/ubuntu:22.04@sha256:...`) pada
+stage bersama `nodebase`, dengan Node.js 22 dari tarball resmi
+nodejs.org (versi + SHA-256 per arsitektur dipatok di Dockerfile;
+tag `node:*_jammy` sudah tidak diterbitkan Docker Hub untuk Node 22).
 Entrypoint runtime adalah
 `sh scripts/entrypoint.sh` (disalin di layer terakhir runtime stage)
 yang menjalankan self-install per instance lalu

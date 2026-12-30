@@ -1,6 +1,32 @@
 
+# --- Base bersama: Ubuntu 22.04 (Jammy) + Node.js 22 tarball resmi ---
+# Tag node:*_jammy sudah tidak diterbitkan Docker Hub untuk Node 22,
+# jadi base-nya ubuntu:22.04 ter-pin digest dan Node dipasang dari
+# tarball resmi nodejs.org (versi + SHA-256 per arsitektur dipatok di
+# sini; bila NODE_VERSION dinaikkan, SHA-256-nya wajib diganti juga).
+# Stage nodebase ini dipakai ulang oleh stage build dan runtime.
+FROM mirror.gcr.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f AS nodebase
+ARG TARGETARCH
+ARG NODE_VERSION=22.24.0
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) node_arch=x64;   node_sha256=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
+      arm64) node_arch=arm64; node_sha256=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
+      *) echo "Unsupported Docker target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL --retry 3 --output /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+    printf '%s  %s\n' "$node_sha256" /tmp/node.tar.xz | sha256sum --check --status; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
+    rm -f /tmp/node.tar.xz; \
+    id node >/dev/null 2>&1 || useradd --create-home --uid 1000 --shell /bin/bash node; \
+    node --version; npm --version
+
 # --- Stage 1: build gateway TypeScript (server.ts -> dist/server.js) ---
-FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
+FROM nodebase AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --include=dev
@@ -17,7 +43,7 @@ RUN npm prune --omit=dev \
     && /app/node_modules/.bin/opencode --version
 
 # --- Stage 2: runtime ---
-FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+FROM nodebase
 
 ENV NODE_ENV=production \
     PORT=3000 \
@@ -36,8 +62,10 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 COPY package.json package-lock.json ./
+# ca-certificates + curl sudah ada dari stage nodebase; di sini hanya unzip
+# (dipakai melepas arsip Xray di bawah).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && apt-get install -y --no-install-recommends unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Dependencies produksi + hasil compile disalin dari stage build.

@@ -73,18 +73,23 @@ touch /home/kasm/.vnc/.de-was-selected
 # pada langkah 4, jadi ini dicoba lagi di akhir script).
 chown -R kasm:kasm /home/kasm
 
-# --- 3. KasmVNC .deb resmi (versi + SHA-256 dipatok) ---
-case "$ARCH" in
-  amd64) kasm_sha256=5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993 ;;
-  arm64) kasm_sha256=b847429cbcf95736fdd5c3be682eea38cae4d689f012eec9c2d5f221b175d1c2 ;;
+# --- 3. KasmVNC .deb resmi (versi + SHA-256 dipatok per distro) ---
+# Container aplikasi ini Ubuntu Jammy; varian debian_bookworm tetap
+# didukung di sini bila base image-nya diganti balik ke Debian.
+. /etc/os-release
+case "${ID}:${VERSION_CODENAME}:${ARCH}" in
+  debian:bookworm:amd64) kasm_asset=debian_bookworm; kasm_sha256=5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993 ;;
+  debian:bookworm:arm64) kasm_asset=debian_bookworm; kasm_sha256=b847429cbcf95736fdd5c3be682eea38cae4d689f012eec9c2d5f221b175d1c2 ;;
+  ubuntu:jammy:amd64)    kasm_asset=ubuntu_jammy;    kasm_sha256=a7fb93f4ce3cfc93a3ddd593c23a437d8929791a79e1598ff2901cc7020b3e8f ;;
+  ubuntu:jammy:arm64)    kasm_asset=ubuntu_jammy;    kasm_sha256=c537cc8be5bb316fdb9144c8296cdc1e111ca735064e66bb208d986dd61e64f6 ;;
   *)
-    echo "[install-desktop] arsitektur $ARCH tidak didukung KasmVNC .deb" >&2
+    echo "[install-desktop] kombinasi distro/arsitektur ${ID}:${VERSION_CODENAME}:${ARCH} tidak didukung KasmVNC .deb" >&2
     exit 1
     ;;
 esac
-log "unduh KasmVNC v$KASMVNC_VERSION ($ARCH) dan verifikasi SHA-256"
+log "unduh KasmVNC v$KASMVNC_VERSION ($kasm_asset/$ARCH) dan verifikasi SHA-256"
 curl -fsSL --retry 3 --output /tmp/kasmvnc.deb \
-  "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_debian_bookworm_${KASMVNC_VERSION}_${ARCH}.deb"
+  "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_${kasm_asset}_${KASMVNC_VERSION}_${ARCH}.deb"
 printf '%s  %s\n' "$kasm_sha256" /tmp/kasmvnc.deb | sha256sum --check --status
 apt-get install -y --no-install-recommends /tmp/kasmvnc.deb
 rm -f /tmp/kasmvnc.deb
@@ -97,8 +102,15 @@ if [ "$ARCH" = "amd64" ]; then
   apt-get install -y --no-install-recommends /tmp/google-chrome.deb
   rm -f /tmp/google-chrome.deb
 else
-  log "chrome untuk $ARCH tidak tersedia dari Google; install chromium Debian"
-  apt-get install -y --no-install-recommends chromium
+  if [ "${ID:-}" = "ubuntu" ]; then
+    # Di Ubuntu paket chromium adalah transisi ke snap — tidak bisa jalan
+    # di container. Browser desktop di arm64 memakai Chromium dari
+    # Playwright (langkah 5), jadi distro chromium sengaja dilewati.
+    log "chromium distro dilewati di Ubuntu $ARCH (snap); browser desktop memakai Chromium Playwright"
+  else
+    log "chrome untuk $ARCH tidak tersedia dari Google; install chromium Debian"
+    apt-get install -y --no-install-recommends chromium
+  fi
 fi
 cp -f /usr/share/applications/google-chrome.desktop /home/kasm/Desktop/ 2>/dev/null || true
 cp -f /usr/share/applications/chromium.desktop /home/kasm/Desktop/ 2>/dev/null || true
