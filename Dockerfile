@@ -54,6 +54,6 @@ RUN set -eux; \
 
 RUN mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode \
     && chown -R node:node /workspace
-USER node
+USER root
 EXPOSE 3000
 ENTRYPOINT ["node", "dist/server.js"]
