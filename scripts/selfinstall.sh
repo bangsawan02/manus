@@ -30,6 +30,10 @@
 #   (XFCE + KasmVNC + Chrome + Playwright) lewat install-desktop.sh:
 #   mode SELFINSTALL_DESKTOP: "1" = install saat boot, "auto" (default)
 #   = install malas saat /xfce pertama kali diakses, "0" = nonaktif.
+# - Pengecualian kedua adalah engine CDP (Moli single-binary) lewat
+#   install-cdp.sh: mode SELFINSTALL_CDP: "1" = install saat boot,
+#   "auto" (default) = install malas saat /cdp pertama diakses,
+#   "0" = CDP nonaktif. Marker-nya sendiri, di luar SIG dasar di bawah.
 # - Ingat batas startup Cloud Run: container harus listen di $PORT dalam
 #   4 menit setelah start. Jaga daftar paket tetap ramping.
 
@@ -93,6 +97,20 @@ case "${SELFINSTALL_DESKTOP:-auto}" in
     ;;
   *)
     log "desktop mode auto: install malas saat /xfce pertama kali diakses setelah autentikasi"
+    ;;
+esac
+
+# --- CDP: engine Moli untuk rute /cdp (install malas, lihat install-cdp.sh) ---
+case "${SELFINSTALL_CDP:-auto}" in
+  1)
+    log "SELFINSTALL_CDP=1: install engine CDP (moli) saat boot"
+    sh "$ROOT_DIR/scripts/install-cdp.sh"
+    ;;
+  0)
+    log "CDP nonaktif (SELFINSTALL_CDP=0)"
+    ;;
+  *)
+    log "CDP mode auto: install malas saat /cdp pertama kali diakses"
     ;;
 esac
 

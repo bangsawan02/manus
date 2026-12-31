@@ -19,6 +19,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as net from "node:net";
 import * as path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import httpProxy from "http-proxy";
@@ -871,6 +872,188 @@ function stopProxySidecar(): void {
 }
 
 // ---------------------------------------------------------------------------
+// CDP (Chrome DevTools Protocol) di /cdp — mesinnya Moli single-binary
+// (lexmount/moli, kompatibel CDP seperti Chromium), diinstall runtime
+// oleh scripts/install-cdp.sh (self-install saja, tidak di-bake ke image).
+// Pola sama seperti desktop: mode SELFINSTALL_CDP: "1" = install saat
+// boot (entrypoint/selfinstall.sh), "auto" (default) = install malas saat
+// /cdp pertama diakses, "0" = nonaktif total. Satu proses moli per
+// koneksi WS (seperti browser-run-cdp upstream), proxy frame transparan.
+// ---------------------------------------------------------------------------
+
+const cdpPath = "/cdp";
+const cdpMode = (process.env.SELFINSTALL_CDP || "auto").toLowerCase();
+const cdpEnabled = cdpMode !== "0";
+const cdpHome = process.env.BROWSER_CDP_HOME || path.join(dataHome, "cdp");
+const cdpMaxSessionsRaw = Number(process.env.CDP_MAX_SESSIONS ?? 4);
+const cdpMaxSessions = Number.isInteger(cdpMaxSessionsRaw) && cdpMaxSessionsRaw >= 0 ? cdpMaxSessionsRaw : 4;
+const cdpKeepAliveDefaultMsRaw = Number(process.env.CDP_KEEP_ALIVE_MS ?? 0);
+const cdpKeepAliveDefaultMs =
+  Number.isFinite(cdpKeepAliveDefaultMsRaw) && cdpKeepAliveDefaultMsRaw > 0 ? Math.trunc(cdpKeepAliveDefaultMsRaw) : 0;
+const cdpMaxKeepAliveMsRaw = Number(process.env.CDP_MAX_KEEP_ALIVE_MS ?? 3600000);
+const cdpMaxKeepAliveMs =
+  Number.isFinite(cdpMaxKeepAliveMsRaw) && cdpMaxKeepAliveMsRaw > 0 ? Math.trunc(cdpMaxKeepAliveMsRaw) : 0;
+
+let cdpInstalling = false;
+let cdpInstallError: string | null = null;
+const cdpSessions = new Map<string, { child: ChildProcess; createdAt: string; keepAliveMs: number }>();
+
+function cdpBinary(): string {
+  const candidates = [
+    process.env.CDP_MOLI_PATH || "",
+    process.env.MOLI_PATH || "",
+    path.join(cdpHome, "bin", "moli"),
+    path.join(projectRoot, "node_modules", ".bin", "moli"),
+    path.join(process.env.HOME || "/root", ".local", "bin", "moli"),
+    "/usr/local/bin/moli",
+  ].filter(Boolean);
+  return candidates.find((c) => fs.existsSync(c)) ?? candidates[2];
+}
+
+function cdpInstalled(): boolean {
+  return fs.existsSync(cdpBinary());
+}
+
+function cdpState(): string {
+  if (!cdpEnabled) return "disabled";
+  if (cdpInstalling) return "provisioning";
+  if (cdpInstalled()) return "ready";
+  return cdpInstallError ? "error" : "not_installed";
+}
+
+function cdpStatus(): Record<string, unknown> {
+  return {
+    enabled: cdpEnabled,
+    mode: cdpMode,
+    state: cdpState(),
+    installed: cdpInstalled(),
+    installing: cdpInstalling,
+    activeSessions: cdpSessions.size,
+    maxSessions: cdpMaxSessions,
+    binary: cdpBinary(),
+    binaryExists: cdpInstalled(),
+    home: cdpHome,
+    keepAliveDefaultMs: cdpKeepAliveDefaultMs,
+    keepAliveMaxMs: cdpMaxKeepAliveMs,
+    installError: cdpInstallError,
+  };
+}
+
+function triggerCdpInstall(): void {
+  if (cdpInstalling || !cdpEnabled) return;
+  const script = path.join(projectRoot, "scripts", "install-cdp.sh");
+  if (!fs.existsSync(script)) {
+    console.error(`CDP: scripts/install-cdp.sh tidak ditemukan di ${script}`);
+    cdpInstallError = "install-cdp.sh tidak ditemukan";
+    return;
+  }
+  cdpInstalling = true;
+  cdpInstallError = null;
+  console.log("CDP: menginstall engine Moli (pertama kali; bisa beberapa menit)...");
+  const child = spawn("sh", [script], {
+    cwd: projectRoot,
+    env: { ...process.env, BROWSER_CDP_HOME: cdpHome },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  child.once("error", (error) => {
+    cdpInstalling = false;
+    cdpInstallError = error.message;
+    console.error(`CDP: gagal menjalankan install-cdp.sh: ${error.message}`);
+  });
+  child.once("exit", (code, signal) => {
+    cdpInstalling = false;
+    if (code === 0 && cdpInstalled()) {
+      console.log("CDP: engine Moli terpasang; endpoint /cdp/devtools/browser siap");
+    } else {
+      cdpInstallError = `install-cdp.sh keluar (code=${code}, signal=${signal})`;
+      console.error(`CDP: ${cdpInstallError}; kunjungi lagi untuk mencoba ulang`);
+    }
+  });
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function waitMoliWs(port: number, child: ChildProcess): Promise<string> {
+  const deadline = Date.now() + 20000;
+  const attempt = (): Promise<string> =>
+    new Promise((resolve, reject) => {
+      if (child.exitCode !== null) {
+        reject(new Error(`moli exited code=${child.exitCode}`));
+        return;
+      }
+      const req = http.get(`http://127.0.0.1:${port}/json/version`, { timeout: 2000 }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.once("end", () => {
+          try {
+            const j = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { webSocketDebuggerUrl?: string };
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300 && j.webSocketDebuggerUrl) {
+              resolve(j.webSocketDebuggerUrl);
+              return;
+            }
+          } catch {
+            // belum siap, coba lagi
+          }
+          retry();
+        });
+      });
+      req.once("timeout", () => req.destroy(new Error("timeout")));
+      req.once("error", () => retry());
+      function retry(): void {
+        if (Date.now() >= deadline) reject(new Error("moli serve timeout"));
+        else setTimeout(() => attempt().then(resolve, reject), 200);
+      }
+    });
+  return attempt();
+}
+
+function parseKeepAlive(raw: string | null): number {
+  let keepAlive = cdpKeepAliveDefaultMs;
+  if (raw !== null && raw !== "") {
+    if (raw === "0" || raw === "unlimited" || raw === "infinite") {
+      keepAlive = 0;
+    } else {
+      const requested = Number(raw);
+      if (Number.isFinite(requested)) {
+        if (requested <= 0) keepAlive = 0;
+        else {
+          const clamped = Math.max(Math.trunc(requested), 1000);
+          keepAlive = cdpMaxKeepAliveMs > 0 ? Math.min(clamped, cdpMaxKeepAliveMs) : clamped;
+        }
+      }
+    }
+  }
+  return keepAlive;
+}
+
+function tokenValueMatches(provided: string, expected: string): boolean {
+  const a = Buffer.from(String(provided || ""));
+  const b = Buffer.from(String(expected || ""));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function cdpWsBase(req: http.IncomingMessage): string {
+  const host =
+    firstHeader(req.headers["x-forwarded-host"]) || firstHeader(req.headers.host) || "";
+  const proto = firstHeader(req.headers["x-forwarded-proto"]).toLowerCase() || "http";
+  if (host) return `${proto === "https" ? "wss" : "ws"}://${host}`;
+  const derived = publicHostForRequest(req);
+  const suffix =
+    (derived.tls && derived.port !== 443) || (!derived.tls && derived.port !== 80) ? `:${derived.port}` : "";
+  return `${derived.tls ? "wss" : "ws"}://${derived.host}${suffix}`;
+}
+
+// ---------------------------------------------------------------------------
 // Desktop XFCE/KasmVNC di /xfce (install runtime, bukan baked — lihat
 // scripts/install-desktop.sh). Xray & OpenCode TIDAK ikut pola ini:
 // keduanya baked ke image saat docker build dan tidak pernah diinstall
@@ -948,6 +1131,7 @@ function selfInstallStatus(): Record<string, unknown> {
       running: desk.running === true,
       installing: desktopInstalling,
     },
+    cdp: cdpStatus(),
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1168,6 +1352,16 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
           ? "Terinstall & berjalan"
           : "Terinstall, belum berjalan"
         : "Belum terinstall (otomatis saat /xfce pertama diakses)";
+  const cst = cdpStatus() as { enabled: boolean; state: string };
+  const cdpText = !cst.enabled
+    ? "Nonaktif (SELFINSTALL_CDP=0)"
+    : cst.state === "ready"
+      ? "Siap (Moli terpasang)"
+      : cst.state === "provisioning"
+        ? "Sedang diinstall..."
+        : cst.state === "error"
+          ? "Gagal install (lihat log gateway)"
+          : "Belum terinstall (otomatis saat /cdp pertama diakses)";
   const px = proxyStatus() as { enabled: boolean; configured: boolean; target: string | null };
   const proxyText = px.enabled
     ? `AKTIF via ${px.target || "-"}`
@@ -1187,6 +1381,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<p><span id="badge" class="badge" style="background:${color}">${badge}</span></p>` +
     `<table><tr><td>Self-install dasar (apt+npm)</td><td id="base">${baseText}</td></tr>` +
     `<tr><td>Desktop XFCE/KasmVNC</td><td id="desk">${deskText}</td></tr>` +
+    `<tr><td>CDP engine (Moli)</td><td id="cdpstate">${cdpText}</td></tr>` +
     `<tr><td>Terakhir dicek</td><td id="at">${st.checkedAt}</td></tr></table>` +
     `<h3 style="margin:18px 0 6px;font-size:15px">Proxy OpenCode (VLESS)</h3>` +
     `<table><tr><td>Proxy keluar</td><td id="proxystate">${proxyText}</td></tr></table>` +
@@ -1204,6 +1399,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
     `document.getElementById('base').textContent=s.selfinstall.skipped?'Dilewati (SELFINSTALL_SKIP=1)':(s.selfinstall.baseReady?'Selesai':'Belum selesai');` +
     `document.getElementById('desk').textContent=!s.desktop.enabled?'Nonaktif (SELFINSTALL_DESKTOP=0)':(s.desktop.installing?'Sedang diinstall...':(s.desktop.installed?(s.desktop.running?'Terinstall & berjalan':'Terinstall, belum berjalan'):'Belum terinstall (otomatis saat /xfce pertama diakses)'));` +
+    `if(s.cdp){var dc=s.cdp;document.getElementById('cdpstate').textContent=!dc.enabled?'Nonaktif (SELFINSTALL_CDP=0)':(dc.state==='ready'?'Siap (Moli terpasang)':(dc.state==='provisioning'?'Sedang diinstall...':(dc.state==='error'?'Gagal install (lihat log gateway)':'Belum terinstall (otomatis saat /cdp pertama diakses)')));}` +
     `document.getElementById('at').textContent=s.checkedAt;}catch(e){}}` +
     `document.getElementById('proxyEnabled').addEventListener('change',function(){proxyDirty=true;});` +
     `document.getElementById('proxyUri').addEventListener('input',function(){proxyDirty=true;});` +
@@ -1540,6 +1736,153 @@ function main(): void {
   const proxy = makeProxy(`http://127.0.0.1:${upstreamPort}`, "OpenCode");
   const xrayProxy = makeProxy(`http://127.0.0.1:${xrayPort}`, "Xray");
   const xfceProxy = makeProxy(`http://127.0.0.1:${kasmPort}`, "XFCE/KasmVNC");
+  const cdpProxy = makeProxy("http://127.0.0.1:9223", "CDP/Moli");
+
+  async function handleCdpUpgrade(
+    req: http.IncomingMessage,
+    socket: net.Socket,
+    head: Buffer,
+    url: URL,
+  ): Promise<void> {
+    const reject = (status: number, body: Record<string, unknown>): void => {
+      try {
+        socket.write(
+          `HTTP/1.1 ${status}\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n${JSON.stringify(body)}`,
+        );
+      } catch {
+        // socket sudah mati
+      }
+      socket.destroy();
+    };
+    if (!cdpEnabled) {
+      reject(503, { error: "CDP dinonaktifkan (SELFINSTALL_CDP=0)" });
+      return;
+    }
+    const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    const queryToken = url.searchParams.get("access_token") || "";
+    if (!passwordMatches(req) && !tokenValueMatches(queryToken, password)) {
+      reject(401, {
+        error: "Unauthorized: gunakan Authorization: Bearer <OPENCODE_PASSWORD> atau ?access_token=<OPENCODE_PASSWORD>",
+      });
+      return;
+    }
+    if (cdpMaxSessions > 0 && cdpSessions.size >= cdpMaxSessions) {
+      reject(429, { error: "Session limit reached", maxSessions: cdpMaxSessions, activeSessions: cdpSessions.size });
+      return;
+    }
+    if (!cdpInstalled()) {
+      triggerCdpInstall();
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline && !cdpInstalled()) await delay(500);
+    }
+    if (!cdpInstalled()) {
+      reject(503, {
+        error: "Moli (CDP engine) belum siap",
+        moliReady: cdpState(),
+        ...(cdpInstallError ? { installError: cdpInstallError } : {}),
+      });
+      return;
+    }
+
+    const keepAlive = parseKeepAlive(url.searchParams.get("keep_alive"));
+    const sessionId = crypto.randomUUID();
+    let child: ChildProcess | undefined;
+    let closed = false;
+    let proxied = false;
+    let timer: NodeJS.Timeout | undefined;
+    let exitInfo = "";
+    let stderrTail = "";
+    const cleanup = (): void => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      cdpSessions.delete(sessionId);
+      if (child) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // sudah mati
+        }
+        const c = child;
+        setTimeout(() => {
+          try {
+            c.kill("SIGKILL");
+          } catch {
+            // sudah mati
+          }
+        }, 2000).unref();
+      }
+      console.log(`CDP: session=${sessionId} closed (active=${cdpSessions.size})`);
+    };
+    const touch = (): void => {
+      if (timer) clearTimeout(timer);
+      if (keepAlive > 0) {
+        timer = setTimeout(() => {
+          console.log(`CDP: session=${sessionId} keep_alive expired after ${keepAlive}ms`);
+          try {
+            socket.destroy();
+          } catch {
+            // sudah mati
+          }
+          cleanup();
+        }, keepAlive);
+        timer.unref?.();
+      }
+    };
+    socket.once("close", cleanup);
+    socket.once("error", cleanup);
+    touch();
+
+    try {
+      const bin = cdpBinary();
+      const port = await getFreePort();
+      child = spawn(bin, ["serve", "--layout", "--host", "127.0.0.1", "--port", String(port)], {
+        env: { ...process.env },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      const cp = child;
+      cp.stderr?.on("data", (d: Buffer) => {
+        stderrTail = (stderrTail + String(d)).slice(-2000);
+      });
+      cp.once("exit", (code, signal) => {
+        exitInfo = signal ? `signal=${signal}` : `code=${code}`;
+        if (!closed) {
+          try {
+            socket.destroy();
+          } catch {
+            // sudah mati
+          }
+          cleanup();
+        }
+      });
+      const wsUrl = await waitMoliWs(port, cp);
+      if (closed || socket.destroyed) {
+        cleanup();
+        return;
+      }
+      const target = new URL(wsUrl);
+      cdpSessions.set(sessionId, { child: cp, createdAt: new Date().toISOString(), keepAliveMs: keepAlive });
+      touch();
+      socket.on("data", touch);
+      req.url = target.pathname + target.search;
+      proxied = true;
+      cdpProxy.ws(req, socket, head, { target: `http://127.0.0.1:${port}` });
+      console.log(`CDP: session=${sessionId} moli pid=${cp.pid} port=${port} keepAlive=${keepAlive}ms`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`CDP: gagal spawn/proxy moli: ${msg} ${exitInfo} ${stderrTail.trim().split("\n").filter(Boolean).slice(-3).join(" | ")}`);
+      cleanup();
+      if (!proxied) {
+        reject(503, { error: `CDP engine gagal start: ${msg}` });
+      } else {
+        try {
+          socket.destroy();
+        } catch {
+          // sudah mati
+        }
+      }
+    }
+  }
 
   server = http.createServer((request, response) => {
     let pathname = request.url || "/";
@@ -1569,6 +1912,116 @@ function main(): void {
     if (pathname === ocPath || pathname.startsWith(`${ocPath}/`)) {
       request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
       proxy.web(request, response);
+      return;
+    }
+
+    // --- CDP (Moli) di /cdp: halaman status + health/api + json/version ---
+    // WS browser ditangani handler upgrade khusus di bawah (satu proses
+    // moli per koneksi). Path HTTP lain di bawah /cdp tidak di-proxy ke
+    // mana pun: 503 saat provisioning, 404 sesudah siap.
+    if (pathname === cdpPath || pathname.startsWith(`${cdpPath}/`)) {
+      if (!cdpEnabled) {
+        sendJson(response, 503, { error: "CDP dinonaktifkan (SELFINSTALL_CDP=0)" });
+        return;
+      }
+      const sub = pathname.slice(cdpPath.length) || "/";
+      const method0 = (request.method || "GET").toUpperCase();
+      if (method0 === "GET" && sub === "/") {
+        const wsBase = cdpWsBase(request);
+        const esc = (s: string): string =>
+          s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+        const stateLabel =
+          cdpState() === "ready"
+            ? "Siap (Moli terpasang)"
+            : cdpInstalling
+              ? "Sedang diinstall..."
+              : cdpInstallError
+                ? "Gagal install (lihat log gateway)"
+                : "Belum terinstall (install otomatis saat endpoint WS pertama dipakai)";
+        const html =
+          `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>CDP (Moli) — opencweb-gateway</title><style>` +
+          `body{font-family:system-ui,sans-serif;background:#0b1220;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}` +
+          `.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:28px 32px;max-width:640px;width:92%}` +
+          `h1{font-size:20px;margin:0 0 4px}code{background:#0b1220;border:1px solid #1f2937;border-radius:6px;padding:2px 6px;word-break:break-all}` +
+          `p,li{color:#9ca3af;font-size:14px}a{color:#60a5fa}` +
+          `</style></head><body><div class="card"><h1>CDP (Moli)</h1>` +
+          `<p>Mesin Chrome DevTools Protocol untuk Puppeteer/Playwright. Status: <b id="cdpstate">${stateLabel}</b></p>` +
+          `<p>Endpoint WS: <code>${esc(wsBase)}${cdpPath}/devtools/browser?keep_alive=600000</code></p>` +
+          `<p>Auth: header <code>Authorization: Bearer &lt;OPENCODE_PASSWORD&gt;</code> atau <code>?access_token=&lt;OPENCODE_PASSWORD&gt;</code></p>` +
+          `<p><a href="${cdpPath}/health">/cdp/health</a> · <a href="${cdpPath}/api">/cdp/api</a> · <a href="/">status gateway</a></p></div>` +
+          `<script>(function(){async function f(){try{var r=await fetch('/cdp/health');var s=await r.json();` +
+          `document.getElementById('cdpstate').textContent=s.cdpReady?'Siap (Moli terpasang)':(s.moliReady==='provisioning'?'Sedang diinstall...':(s.moliReady==='error'?'Gagal install (lihat log gateway)':'Belum terinstall'));}catch(e){}}f();setInterval(f,5000);})();</script>` +
+          `</body></html>`;
+        response.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(html);
+        return;
+      }
+      if (method0 === "GET" && sub === "/health") {
+        sendJson(response, 200, {
+          status: "ok",
+          engine: "moli",
+          moliReady: cdpState(),
+          cdpReady: cdpInstalled(),
+          activeSessions: cdpSessions.size,
+          maxSessions: cdpMaxSessions,
+          binary: cdpBinary(),
+          binaryExists: cdpInstalled(),
+          home: cdpHome,
+          keepAliveDefaultMs: cdpKeepAliveDefaultMs,
+          keepAliveMaxMs: cdpMaxKeepAliveMs,
+          ...(cdpInstallError ? { installError: cdpInstallError } : {}),
+          auth: "bearer or access_token",
+          endpoints: [`${cdpPath}/devtools/browser`, `${cdpPath}/browser-run/devtools/browser`],
+        });
+        return;
+      }
+      if (method0 === "GET" && sub === "/api") {
+        const qs = cdpKeepAliveDefaultMs > 0 ? `?keep_alive=${cdpKeepAliveDefaultMs}` : "";
+        sendJson(response, 200, {
+          service: "browser-run-cdp (via opencweb-gateway)",
+          compatibleWith: "Cloudflare Browser Run CDP",
+          connect: `${cdpWsBase(request)}${cdpPath}/devtools/browser${qs}`,
+          auth: "Authorization: Bearer <OPENCODE_PASSWORD> atau ?access_token=<OPENCODE_PASSWORD>",
+          health: `${cdpPath}/health`,
+          homepage: `${cdpPath}/`,
+        });
+        return;
+      }
+      if (method0 === "GET" && sub === "/json/version") {
+        if (!cdpInstalled()) {
+          triggerCdpInstall();
+          sendJson(response, 503, {
+            error: "Moli belum terinstall; provisioning dimulai, coba lagi nanti",
+            moliReady: cdpState(),
+          });
+          return;
+        }
+        sendJson(response, 200, {
+          Browser: "Moli/CDP",
+          "Protocol-Version": "1.3",
+          webSocketDebuggerUrl: `${cdpWsBase(request)}${cdpPath}/devtools/browser`,
+        });
+        return;
+      }
+      if (!cdpInstalled()) {
+        triggerCdpInstall();
+        sendJson(response, 503, {
+          error: "CDP provisioning belum siap",
+          moliReady: cdpState(),
+          hint: "Tunggu engine Moli terpasang lalu coba lagi; status di /cdp/health",
+        });
+        return;
+      }
+      sendJson(response, 404, {
+        error: "Not Found",
+        hint: `WS endpoint: ${cdpWsBase(request)}${cdpPath}/devtools/browser`,
+      });
       return;
     }
 
@@ -1657,6 +2110,17 @@ function main(): void {
       xfceProxy.ws(request, socket, head);
       return;
     }
+    if (
+      pathname === `${cdpPath}/devtools/browser` ||
+      pathname === `${cdpPath}/browser-run/devtools/browser`
+    ) {
+      void handleCdpUpgrade(request, socket, head, url);
+      return;
+    }
+    if (pathname === cdpPath || pathname.startsWith(`${cdpPath}/`)) {
+      socket.destroy();
+      return;
+    }
     if (pathname === ocPath || pathname.startsWith(`${ocPath}/`)) {
       request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
       proxy.ws(request, socket, head);
@@ -1686,6 +2150,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

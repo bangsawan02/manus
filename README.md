@@ -38,6 +38,7 @@ Arsitektur runtime:
 Browser ──► server.ts gateway (:3000)
               │ /                  → halaman status self-install
               │ /oc/*              → proxy strip prefix ke OpenCode
+              │ /cdp/*             → CDP (Moli per-sesi, self-install)
               │ rute custom cocok? → handler di server.ts
               │ WS /xray           → Xray VLESS (127.0.0.1:10000)
               │ tidak cocok        → proxy HTTP+WebSocket
@@ -84,6 +85,9 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
 | `VLESS_PROXY_URI` | — | URI VLESS eksternal untuk proxy keluar OpenCode (fallback bila `data/proxy/config.json` belum ada) |
 | `VLESS_PROXY_ENABLED` | `true` bila URI dari env | On/off awal proxy keluar; sesudahnya dikontrol toggle di homepage `/` |
+| `SELFINSTALL_CDP` | `auto` | Mode install engine CDP (Moli): `1`=boot, `auto`=malas saat `/cdp` pertama, `0`=nonaktif |
+| `CDP_MAX_SESSIONS` | `4` | Batas sesi CDP paralel (`0` = tanpa batas) |
+| `CDP_KEEP_ALIVE_MS` | `0` | Keep-alive default sesi CDP bila client tidak mengirim `?keep_alive=` |
 | `PUBLIC_HOST` | *(dari request)* | Host publik share-link; kosong = diturunkan dari `Host`/`X-Forwarded-Host` (publish Manus), env tetap menang bila diisi |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
 | `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
@@ -210,6 +214,12 @@ Rute bawaan di `server.ts`:
 | GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
 | GET | `/api/proxy/status` | Status proxy keluar OpenCode (tanpa URI/secret) |
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
+| GET | `/cdp/` | Halaman status CDP (engine Moli) + snippet koneksi |
+| GET | `/cdp/health` | Status CDP JSON (ready/provisioning/error, sesi aktif) |
+| GET | `/cdp/api` | Info endpoint CDP JSON |
+| GET | `/cdp/json/version` | Version JSON dengan `webSocketDebuggerUrl` publik |
+| WS | `/cdp/devtools/browser` | CDP WebSocket per-sesi (Bearer/`access_token`, `keep_alive`) |
+| WS | `/cdp/browser-run/devtools/browser` | Alias path Cloudflare Browser Run |
 | GET | `/readyz` | Cek upstream `/api/info` (dipakai healthcheck platform) |
 | GET | `/healthz` | Liveness gateway |
 | GET | `/api/gateway/info` | Info gateway + status DB + daftar rute |
