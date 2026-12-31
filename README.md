@@ -36,6 +36,8 @@ Arsitektur runtime:
 
 ```
 Browser ──► server.ts gateway (:3000)
+              │ /                  → halaman status self-install
+              │ /oc/*              → proxy strip prefix ke OpenCode
               │ rute custom cocok? → handler di server.ts
               │ WS /xray           → Xray VLESS (127.0.0.1:10000)
               │ tidak cocok        → proxy HTTP+WebSocket
@@ -56,7 +58,7 @@ npm run build           # compile server.ts -> dist/server.js
 OPENCODE_PASSWORD='password-kuat' NODE_ENV=production npm start
 ```
 
-Buka `http://localhost:3000`, login Basic Auth user `opencode`.
+Buka `http://localhost:3000` untuk halaman status self-install; UI OpenCode ada di `http://localhost:3000/oc`, login Basic Auth user `opencode`.
 Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 (snapshot bawaan di workspace ini), OpenCode langsung memakainya.
 
@@ -202,6 +204,8 @@ Rute bawaan di `server.ts`:
 
 | Method | Rute | Jawaban |
 |---|---|---|
+| GET/HEAD | `/` | Halaman status self-install (ready/belum, auto-refresh) |
+| GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
 | GET | `/readyz` | Cek upstream `/api/info` (dipakai healthcheck platform) |
 | GET | `/healthz` | Liveness gateway |
 | GET | `/api/gateway/info` | Info gateway + status DB + daftar rute |
@@ -214,6 +218,7 @@ Rute bawaan di `server.ts`:
 | GET | `/api/xray/share` | Share-link VLESS NekoBox — **wajib Basic Auth** |
 | POST | `/api/echo` | Contoh POST: memantulkan body JSON (contoh pola) |
 | WS | `/xray` | WebSocket VLESS Xray (path dipertahankan) |
+| * | `/oc/*` | OpenCode upstream (prefix `/oc` di-strip sebelum proxy) |
 | * | *(sisanya)* | Diteruskan ke OpenCode upstream (termasuk WebSocket) |
 
 ### Menambah rute baru

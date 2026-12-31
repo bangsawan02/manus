@@ -5,6 +5,8 @@
  * ------------------------------
  * Gateway di depan OpenCode Web (upstream, port internal):
  *   - Rute custom di file ini dicocokkan LEBIH DULU.
+ *   - /      -> halaman status self-install (ready/belum), BUKAN OpenCode
+ *   - /oc    -> OpenCode Web UI (strip prefix /oc, lalu proxy ke upstream)
  *   - /xray  -> Xray VLESS WebSocket (untuk client seperti NekoBox)
  *   - /xfce  -> desktop XFCE via KasmVNC (install malas saat pertama diakses)
  *   - Semua rute lain (termasuk WebSocket) diteruskan ke OpenCode.
@@ -89,6 +91,7 @@ const desktopMode = (process.env.SELFINSTALL_DESKTOP || "auto").toLowerCase();
 const xfceEnabled = desktopMode !== "0";
 const kasmPort = validPort(process.env.KASMVNC_PORT, 6901);
 const xfcePath = "/xfce";
+const ocPath = "/oc";
 const kasmUser = "kasm";
 const kasmHome = "/home/kasm";
 const npmPrefixDir = process.env.SELFINSTALL_NPM_PREFIX || "/workspace/selfinstall";
@@ -711,6 +714,49 @@ function xfceStatus(): Record<string, unknown> {
   };
 }
 
+/**
+ * Status self-install instance ini, untuk halaman "/" dan
+ * GET /api/selfinstall/status. Marker dasar meniru persis
+ * scripts/selfinstall.sh: sha256("APT|NPM|PREFIX|DESKTOP")[:16]
+ * di /tmp/.opencweb-selfinstalled-<sig> (env kosong = default shell `:—`).
+ */
+function selfInstallStatus(): Record<string, unknown> {
+  const apt = process.env.SELFINSTALL_APT || "sudo procps git";
+  const npm = process.env.SELFINSTALL_NPM || "";
+  const desktopRaw = process.env.SELFINSTALL_DESKTOP || "auto";
+  const sig = crypto
+    .createHash("sha256")
+    .update(`${apt}|${npm}|${npmPrefixDir}|${desktopRaw}`)
+    .digest("hex")
+    .slice(0, 16);
+  const skipped = process.env.SELFINSTALL_SKIP === "1";
+  const baseMarker = `/tmp/.opencweb-selfinstalled-${sig}`;
+  const baseReady = skipped ? false : fs.existsSync(baseMarker);
+  const desk = xfceStatus();
+  const desktopReady = !xfceEnabled || desk.xfceInstalled === true;
+  const ready = (skipped || baseReady) && desktopReady && !desktopInstalling;
+  const installing = !ready && (desktopInstalling || (!skipped && !baseReady));
+  return {
+    ready,
+    installing,
+    selfinstall: {
+      skipped,
+      baseReady,
+      marker: baseMarker,
+      aptPackages: apt,
+      npmPackages: npm,
+    },
+    desktop: {
+      enabled: xfceEnabled,
+      mode: desktopMode,
+      installed: desk.xfceInstalled === true,
+      running: desk.running === true,
+      installing: desktopInstalling,
+    },
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 /** uid/gid user "kasm" dari /etc/passwd (fallback 1001:1001, dibuat install-desktop.sh). */
 function kasmIds(): { uid: number; gid: number } {
   try {
@@ -871,6 +917,68 @@ function triggerDesktopInstall(): void {
 //   });
 // ---------------------------------------------------------------------------
 
+registerRoute("GET", "/api/selfinstall/status", (_req, res) => {
+  sendJson(res, 200, selfInstallStatus());
+});
+
+function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
+  const st = selfInstallStatus() as {
+    ready: boolean;
+    installing: boolean;
+    selfinstall: { skipped: boolean; baseReady: boolean };
+    desktop: { enabled: boolean; installed: boolean; running: boolean; installing: boolean };
+    checkedAt: string;
+  };
+  const badge = st.ready ? "READY" : st.installing ? "SEDANG DIINSTALL" : "BELUM READY";
+  const color = st.ready ? "#15803d" : st.installing ? "#b45309" : "#b91c1c";
+  const baseText = st.selfinstall.skipped
+    ? "Dilewati (SELFINSTALL_SKIP=1)"
+    : st.selfinstall.baseReady
+      ? "Selesai"
+      : "Belum selesai";
+  const deskText = !st.desktop.enabled
+    ? "Nonaktif (SELFINSTALL_DESKTOP=0)"
+    : st.desktop.installing
+      ? "Sedang diinstall..."
+      : st.desktop.installed
+        ? st.desktop.running
+          ? "Terinstall & berjalan"
+          : "Terinstall, belum berjalan"
+        : "Belum terinstall (otomatis saat /xfce pertama diakses)";
+  const html =
+    `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>opencweb-gateway — status self-install</title><style>` +
+    `body{font-family:system-ui,sans-serif;background:#0b1220;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}` +
+    `.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:28px 32px;max-width:540px;width:92%}` +
+    `h1{font-size:20px;margin:0 0 4px}.badge{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:700;color:#fff;background:${color}}` +
+    `p{color:#9ca3af;font-size:14px}table{width:100%;font-size:14px;border-collapse:collapse}td{padding:6px 0}td:first-child{color:#9ca3af}a{color:#60a5fa}` +
+    `</style></head><body><div class="card"><h1>opencweb-gateway</h1>` +
+    `<p>Status self-install instance ini</p>` +
+    `<p><span id="badge" class="badge" style="background:${color}">${badge}</span></p>` +
+    `<table><tr><td>Self-install dasar (apt+npm)</td><td id="base">${baseText}</td></tr>` +
+    `<tr><td>Desktop XFCE/KasmVNC</td><td id="desk">${deskText}</td></tr>` +
+    `<tr><td>Terakhir dicek</td><td id="at">${st.checkedAt}</td></tr></table>` +
+    `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a></p></div>` +
+    `<script>(function(){async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
+    `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
+    `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
+    `document.getElementById('base').textContent=s.selfinstall.skipped?'Dilewati (SELFINSTALL_SKIP=1)':(s.selfinstall.baseReady?'Selesai':'Belum selesai');` +
+    `document.getElementById('desk').textContent=!s.desktop.enabled?'Nonaktif (SELFINSTALL_DESKTOP=0)':(s.desktop.installing?'Sedang diinstall...':(s.desktop.installed?(s.desktop.running?'Terinstall & berjalan':'Terinstall, belum berjalan'):'Belum terinstall (otomatis saat /xfce pertama diakses)'));` +
+    `document.getElementById('at').textContent=s.checkedAt;}catch(e){}}f();setInterval(f,5000);})();</script>` +
+    `</body></html>`;
+  res.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(headOnly ? undefined : html);
+}
+
+// Halaman utama "/" SENGAJA bukan OpenCode: isinya status self-install.
+registerRoute("GET", "/", (_req, res) => sendStatusPage(res, false));
+registerRoute("HEAD", "/", (_req, res) => sendStatusPage(res, true));
+
 registerRoute("GET", "/readyz", (_req, res) => {
   checkOpenCode((healthy) => {
     res.writeHead(healthy ? 200 : 503, {
@@ -898,6 +1006,7 @@ registerRoute("GET", "/api/gateway/info", (_req, res) => {
     dataHome,
     db: dbStatus(),
     xray: xrayStatus(),
+    selfinstall: selfInstallStatus(),
     routes: routeList(),
   });
 });
@@ -1133,6 +1242,17 @@ function main(): void {
       return;
     }
 
+    // --- OpenCode Web di /oc (strip prefix) ---
+    // UI-nya memakai aset/API absolut dari origin root (/assets/*, /api/*),
+    // jadi hanya dokumen awal yang di-strip di sini; sisanya jatuh ke
+    // proxy fallback di bawah seperti sebelumnya. "/" sendiri adalah
+    // halaman status (rute custom), bukan OpenCode.
+    if (pathname === ocPath || pathname.startsWith(`${ocPath}/`)) {
+      request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
+      proxy.web(request, response);
+      return;
+    }
+
     // --- Desktop XFCE/KasmVNC di /xfce ---
     // Aset web KasmVNC relatif ("./assets/..."), jadi cukup strip prefix /xfce.
     // WebSocket-nya memakai path absolut /websockify di origin root; itu
@@ -1218,6 +1338,11 @@ function main(): void {
       xfceProxy.ws(request, socket, head);
       return;
     }
+    if (pathname === ocPath || pathname.startsWith(`${ocPath}/`)) {
+      request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
+      proxy.ws(request, socket, head);
+      return;
+    }
     proxy.ws(request, socket, head);
   });
   server.on("error", (error) => {
@@ -1242,6 +1367,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };
