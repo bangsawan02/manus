@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Test Dockerfile di dalam GitHub Codespace (Docker-in-Docker):
 #   bash scripts/test-docker.sh
-# Berisi: build image -> jalankan container -> smoke test gateway, Xray,
-# dan status desktop /xfce (tanpa memicu install desktop yang berat).
+# Berisi: build image -> jalankan container -> smoke test gateway dan Xray.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -70,19 +69,6 @@ if [[ "$xray_url" != vless://* ]]; then
 fi
 echo "URL VLESS ditampilkan setelah autentikasi."
 curl -fs -o /dev/null -u opencode:codespace-smoke-password http://127.0.0.1:3000/api/xray/share
-echo "--- /api/xfce/status + /xfce tanpa auth ---"
-xfce_status=$(curl -fs http://127.0.0.1:3000/api/xfce/status)
-echo "$xfce_status"
-if [[ "$xfce_status" != *'"path":"/xfce"'* ]]; then
-  echo "GAGAL: /api/xfce/status tidak mengembalikan path /xfce"
-  exit 1
-fi
-# Tanpa auth harus 401 DAN tidak boleh memicu install desktop.
-xfce_unauth_status=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/xfce)
-if [ "$xfce_unauth_status" != "401" ]; then
-  echo "GAGAL: /xfce seharusnya meminta Basic Auth (HTTP 401), mendapat $xfce_unauth_status"
-  exit 1
-fi
 echo "=== [4/4] Log terakhir container ==="
 D logs --tail 50 opencweb-test
 

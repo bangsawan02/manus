@@ -53,7 +53,7 @@ COPY package.json package-lock.json ./
 # ca-certificates + curl sudah ada dari stage nodebase; di sini hanya unzip
 # (dipakai melepas arsip Xray di bawah).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends sqlite3 unzip \
+    && apt-get install -y --no-install-recommends sqlite3 unzip libfontconfig1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Dependencies produksi + hasil compile disalin dari stage build.
@@ -92,9 +92,8 @@ RUN mkdir -p /workspace /workspace/data/opencode /workspace/data/config/opencode
 # tidak membatalkan cache layer npm ci / download Xray.
 # Container SENGAJA tetap root: self-install apt saat boot membutuhkan
 # root. Lihat bagian "Root container" di README.md untuk konsekuensinya.
-COPY scripts/entrypoint.sh scripts/selfinstall.sh scripts/install-desktop.sh scripts/xfce-start.sh ./scripts/
-COPY xfce/ ./xfce/
-RUN chmod +x scripts/entrypoint.sh scripts/selfinstall.sh scripts/install-desktop.sh scripts/xfce-start.sh xfce/xstartup
+COPY scripts/entrypoint.sh scripts/install-cdp.sh ./scripts/
+RUN chmod +x scripts/entrypoint.sh scripts/install-cdp.sh
 USER root
 EXPOSE 3000
 ENTRYPOINT ["sh", "scripts/entrypoint.sh"]

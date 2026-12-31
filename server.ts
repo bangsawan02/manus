@@ -8,7 +8,6 @@
  *   - /      -> halaman status self-install (ready/belum), BUKAN OpenCode
  *   - /oc    -> OpenCode Web UI (strip prefix /oc, lalu proxy ke upstream)
  *   - /xray  -> Xray VLESS WebSocket (untuk client seperti NekoBox)
- *   - /xfce  -> desktop XFCE via KasmVNC (install malas saat pertama diakses)
  *   - Semua rute lain (termasuk WebSocket) diteruskan ke OpenCode.
  *   - DB OpenCode disimpan persisten di folder data workspace
  *     (OPENCODE_DATA_HOME, default: <project>/data).
@@ -74,10 +73,8 @@ function envFlag(name: string): boolean {
 // Nilai di data/settings.json MENANG atas env. Tanpa file ini, perilaku
 // persis seperti sebelumnya (semua dari env/default kode) — jadi publish
 // cukup sediakan OPENCODE_PASSWORD (+ NODE_ENV), sisanya bisa diatur
-// belakangan dari homepage. Field selfinstall* berlaku boot berikutnya
-// (entrypoint.sh menerapkannya ke env sebelum selfinstall.sh jalan).
+// belakangan dari homepage.
 interface GatewaySettings {
-  desktopMode: string;
   cdpMode: string;
   cdpMaxSessions: number;
   cdpKeepAliveDefaultMs: number;
@@ -85,9 +82,6 @@ interface GatewaySettings {
   xrayEnabled: boolean;
   xrayTransport: string;
   xrayBlockPrivate: boolean;
-  selfinstallApt: string;
-  selfinstallNpm: string;
-  selfinstallSkip: boolean;
 }
 
 // (Tidak ada file settings.json: nilai runtime hardcoded, lihat loadGatewaySettings.)
@@ -100,7 +94,6 @@ interface GatewaySettings {
 // edit konstanta ini lalu rebuild/publish ulang.
 function loadGatewaySettings(): GatewaySettings {
   return {
-    desktopMode: "auto",
     cdpMode: "auto",
     cdpMaxSessions: 4,
     cdpKeepAliveDefaultMs: 0,
@@ -108,9 +101,6 @@ function loadGatewaySettings(): GatewaySettings {
     xrayEnabled: true,
     xrayTransport: "ws",
     xrayBlockPrivate: true,
-    selfinstallApt: "sudo procps git sqlite3",
-    selfinstallNpm: "",
-    selfinstallSkip: false,
   };
 }
 
@@ -129,22 +119,7 @@ const xrayConfigPath = path.join(xrayDir, "config.json");
 const xrayUuidFile = path.join(xrayDir, "uuid");
 fs.mkdirSync(xrayDir, { recursive: true });
 
-// --- Desktop XFCE/KasmVNC di /xfce (install runtime, BUKAN baked) ---
-// Berbeda dengan Xray/OpenCode yang baked ke image saat docker build,
-// stack desktop (XFCE + KasmVNC + Chrome + Playwright) dipasang
-// saat runtime oleh scripts/install-desktop.sh:
-//   SELFINSTALL_DESKTOP=1     -> install + start saat boot instance
-//   SELFINSTALL_DESKTOP=auto  -> install malas saat /xfce pertama diakses (default)
-//   SELFINSTALL_DESKTOP=0     -> desktop nonaktif total
-let desktopMode = gatewaySettings.desktopMode;
-let xfceEnabled = desktopMode !== "0";
-const kasmPort = 6901;
-const xfcePath = "/xfce";
 const ocPath = "/oc";
-const kasmUser = "kasm";
-const kasmHome = "/home/kasm";
-const npmPrefixDir = "/workspace/selfinstall";
-const playwrightBrowsersPath = path.join(npmPrefixDir, "ms-playwright");
 
 // Untuk share-link NekoBox: host publik tempat gateway ini bisa dijangkau.
 // Boleh dikosongkan — saat request masuk (mis. setelah publish di Manus yang
@@ -312,8 +287,8 @@ const dynamicDefs: DynamicRouteDef[] = [];
 const dynamicFile = path.join(dataHome, "dynamic-routes.json");
 type AnyProxy = ReturnType<typeof httpProxy.createProxyServer>;
 const dynamicProxyCache = new Map<string, AnyProxy>();
-const DYNAMIC_RESERVED_EXACT = new Set(["/", "/oc", "/cdp", "/xfce", "/xray", "/readyz", "/healthz", "/login", "/logout", "/api/routes"]);
-const DYNAMIC_RESERVED_PREFIXES = ["/oc/", "/cdp/", "/xfce/", "/api/routes/"];
+const DYNAMIC_RESERVED_EXACT = new Set(["/", "/oc", "/cdp", "/xray", "/readyz", "/healthz", "/login", "/logout", "/api/routes"]);
+const DYNAMIC_RESERVED_PREFIXES = ["/oc/", "/cdp/", "/api/routes/"];
 
 function substituteDeep(value: unknown, params: Params, query: URLSearchParams): unknown {
   if (typeof value === "string") {
@@ -393,7 +368,7 @@ function validateDynamicRoute(input: unknown): DynamicRouteDef {
     DYNAMIC_RESERVED_EXACT.has(pattern) ||
     DYNAMIC_RESERVED_PREFIXES.some((p) => pattern.startsWith(p))
   ) {
-    throw new Error("pattern bentrok dengan rute bawaan gateway (/, /oc, /cdp, /xfce, /xray, /api/routes, /readyz, /healthz, /login, /logout) dan tidak boleh didaftarkan dinamis");
+    throw new Error("pattern bentrok dengan rute bawaan gateway (/, /oc, /cdp, /xray, /api/routes, /readyz, /healthz, /login, /logout) dan tidak boleh didaftarkan dinamis");
   }
   const rawAction = (o.action ?? {}) as Record<string, unknown>;
   const type = String(rawAction.type ?? "");
@@ -860,7 +835,7 @@ function buildProxyClientConfig(uri: string): boolean {
   if (type === "ws") {
     streamSettings.wsSettings = {
       path: safeDecode(p.params.get("path") || "/"),
-      headers: { Host: wsHost },
+      host: wsHost,
     };
   } else if (type === "xhttp") {
     const xhttpSettings: Record<string, unknown> = {
@@ -891,12 +866,16 @@ function buildProxyClientConfig(uri: string): boolean {
       shortId: p.params.get("sid") || "",
     };
   }
-  const user: Record<string, unknown> = {
+  // Xray-core 26.x: outbound VLESS memakai settings flat satu-user
+  // (address/port/id/encryption/flow); `vnext` dan array `users` sudah dihapus.
+  const outSettings: Record<string, unknown> = {
+    address: p.host,
+    port: p.port,
     id: p.uuid,
     encryption: p.params.get("encryption") || "none",
   };
   const flow = p.params.get("flow");
-  if (flow) user.flow = flow;
+  if (flow) outSettings.flow = flow;
   const config = {
     log: { loglevel: "warning" },
     inbounds: [
@@ -912,7 +891,7 @@ function buildProxyClientConfig(uri: string): boolean {
       {
         tag: "proxy-out",
         protocol: "vless",
-        settings: { vnext: [{ address: p.host, port: p.port, users: [user] }] },
+        settings: outSettings,
         streamSettings,
       },
       { tag: "direct", protocol: "freedom" },
@@ -1322,9 +1301,10 @@ function dbOpErrorStatus(err: unknown): number {
 // ---------------------------------------------------------------------------
 // CDP (Chrome DevTools Protocol) di /cdp — mesinnya Moli single-binary
 // (lexmount/moli, kompatibel CDP seperti Chromium), diinstall runtime
-// oleh scripts/install-cdp.sh (self-install saja, tidak di-bake ke image).
-// Pola sama seperti desktop: mode SELFINSTALL_CDP: "1" = install saat
-// boot (entrypoint/selfinstall.sh), "auto" (default) = install malas saat
+// oleh scripts/install-cdp.sh (tidak di-bake ke image, dan bukan bagian
+// boot: gateway sudah siap sebelum install ini jalan).
+// Mode SELFINSTALL_CDP: "1" = install saat
+// boot (entrypoint.sh), "auto" (default) = install malas saat
 // /cdp pertama diakses, "0" = nonaktif total. Satu proses moli per
 // koneksi WS (seperti browser-run-cdp upstream), proxy frame transparan.
 // ---------------------------------------------------------------------------
@@ -1353,7 +1333,9 @@ function cdpBinary(): string {
 }
 
 function cdpInstalled(): boolean {
-  return fs.existsSync(cdpBinary());
+  // Marker ditulis install-cdp.sh hanya setelah binary terbukti bisa
+  // dijalankan; file binary saja tidak cukup (mis. gagal load libfontconfig).
+  return fs.existsSync(path.join(cdpHome, ".installed")) && fs.existsSync(cdpBinary());
 }
 
 function cdpState(): string {
@@ -1508,234 +1490,17 @@ function cdpWsBase(req: http.IncomingMessage): string {
   return `${derived.tls ? "wss" : "ws"}://${derived.host}${suffix}`;
 }
 
-// ---------------------------------------------------------------------------
-// Desktop XFCE/KasmVNC di /xfce (install runtime, bukan baked — lihat
-// scripts/install-desktop.sh). Xray & OpenCode TIDAK ikut pola ini:
-// keduanya baked ke image saat docker build dan tidak pernah diinstall
-// ulang oleh self-install.
-// ---------------------------------------------------------------------------
-
-function desktopInstalled(): boolean {
-  return fs.existsSync("/usr/bin/kasmvncserver") && fs.existsSync("/usr/bin/startxfce4");
-}
-
-function chromeInstalled(): boolean {
-  return fs.existsSync("/usr/bin/google-chrome") || fs.existsSync("/usr/bin/chromium");
-}
-
-function playwrightInstalled(): boolean {
-  return (
-    fs.existsSync(path.join(npmPrefixDir, "node_modules", ".bin", "playwright")) &&
-    fs.existsSync(playwrightBrowsersPath)
-  );
-}
-
-function xfceStatus(): Record<string, unknown> {
-  return {
-    enabled: xfceEnabled,
-    mode: desktopMode,
-    running: xfceRunning,
-    installing: desktopInstalling,
-    path: xfcePath,
-    kasmPort,
-    kasmvncInstalled: fs.existsSync("/usr/bin/kasmvncserver"),
-    xfceInstalled: desktopInstalled(),
-    chromeInstalled: chromeInstalled(),
-    playwrightInstalled: playwrightInstalled(),
-    playwrightBrowsersPath,
-    kasmUser,
-  };
-}
-
 /**
- * Status self-install instance ini, untuk halaman "/" dan
- * GET /api/selfinstall/status. Marker dasar meniru persis
- * scripts/selfinstall.sh: sha256("APT|NPM|PREFIX|DESKTOP")[:16]
- * di /tmp/.opencweb-selfinstalled-<sig> (env kosong = default shell `:—`).
+ * Status ringkas gateway, untuk halaman "/" dan GET /api/gateway/status.
+ * Tidak ada self-install saat boot: begitu request dilayani, gateway sudah
+ * siap. Install yang tersisa berjalan malas SETELAH ready (engine CDP).
  */
-function selfInstallStatus(): Record<string, unknown> {
-  const apt = process.env.SELFINSTALL_APT || "sudo procps git sqlite3";
-  const npm = process.env.SELFINSTALL_NPM || "";
-  const desktopRaw = process.env.SELFINSTALL_DESKTOP || "auto";
-  const sig = crypto
-    .createHash("sha256")
-    .update(`${apt}|${npm}|${npmPrefixDir}|${desktopRaw}`)
-    .digest("hex")
-    .slice(0, 16);
-  const skipped = process.env.SELFINSTALL_SKIP === "1";
-  const baseMarker = `/tmp/.opencweb-selfinstalled-${sig}`;
-  const baseReady = skipped ? false : fs.existsSync(baseMarker);
-  const desk = xfceStatus();
-  const desktopReady = !xfceEnabled || desk.xfceInstalled === true;
-  const ready = (skipped || baseReady) && desktopReady && !desktopInstalling;
-  const installing = !ready && (desktopInstalling || (!skipped && !baseReady));
+function gatewayStatus(): Record<string, unknown> {
   return {
-    ready,
-    installing,
-    selfinstall: {
-      skipped,
-      baseReady,
-      marker: baseMarker,
-      aptPackages: apt,
-      npmPackages: npm,
-    },
-    desktop: {
-      enabled: xfceEnabled,
-      mode: desktopMode,
-      installed: desk.xfceInstalled === true,
-      running: desk.running === true,
-      installing: desktopInstalling,
-    },
+    ready: true,
     cdp: cdpStatus(),
     checkedAt: new Date().toISOString(),
   };
-}
-
-/** uid/gid user "kasm" dari /etc/passwd (fallback 1001:1001, dibuat install-desktop.sh). */
-function kasmIds(): { uid: number; gid: number } {
-  try {
-    for (const line of fs.readFileSync("/etc/passwd", "utf8").split("\n")) {
-      const parts = line.split(":");
-      if (parts[0] === kasmUser) {
-        const uid = Number(parts[2]);
-        const gid = Number(parts[3]);
-        if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid };
-      }
-    }
-  } catch {
-    // fallback di bawah
-  }
-  return { uid: 1001, gid: 1001 };
-}
-
-/**
- * Tulis password KasmVNC user "kasm" ke ~/.kasmpasswd.
- * Passwordnya SAMA PERSIS dengan OPENCODE_PASSWORD (sengaja, satu
- * password untuk semuanya), diserahkan lewat stdin kasmvncpasswd —
- * tidak lewat argv, env, maupun file plaintext.
- */
-function ensureDesktopPassword(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const { uid, gid } = kasmIds();
-    const child = spawn("kasmvncpasswd", ["-u", kasmUser, "-w"], {
-      uid,
-      gid,
-      stdio: ["pipe", "ignore", "inherit"],
-      env: {
-        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-        HOME: kasmHome,
-        USER: kasmUser,
-        LOGNAME: kasmUser,
-      },
-    });
-    let settled = false;
-    const done = (ok: boolean) => {
-      if (!settled) {
-        settled = true;
-        resolve(ok);
-      }
-    };
-    child.once("error", (error) => {
-      console.error(`XFCE: gagal menjalankan kasmvncpasswd: ${error.message}`);
-      done(false);
-    });
-    child.once("exit", (code) => done(code === 0));
-    if (!child.stdin) {
-      done(false);
-      return;
-    }
-    child.stdin.once("error", () => {});
-    child.stdin.end(`${password}\n${password}\n`);
-  });
-}
-
-function startDesktop(): void {
-  if (!xfceEnabled || xfceRunning || desktopStarting) return;
-  if (!desktopInstalled()) {
-    console.error(
-      "XFCE: stack desktop belum terinstall. Install terjadi otomatis saat /xfce pertama diakses, atau saat boot bila SELFINSTALL_DESKTOP=1.",
-    );
-    return;
-  }
-  const startScript = path.join(projectRoot, "scripts", "xfce-start.sh");
-  if (!fs.existsSync(startScript)) {
-    console.error(`XFCE: scripts/xfce-start.sh tidak ditemukan di ${startScript}`);
-    return;
-  }
-  const { uid, gid } = kasmIds();
-  desktopStarting = true;
-  void ensureDesktopPassword().then((ok) => {
-    desktopStarting = false;
-    if (!ok || stopping || xfceRunning) {
-      if (!ok) console.error("XFCE: password KasmVNC gagal dibuat; desktop tidak distart");
-      return;
-    }
-    xfce = spawn("sh", [startScript], {
-      uid,
-      gid,
-      // Process group sendiri supaya killChild(-pid) saat shutdown ikut
-      // mematikan pohon KasmVNC/XFCE di bawahnya.
-      detached: true,
-      stdio: ["ignore", "inherit", "inherit"],
-      env: {
-        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-        HOME: kasmHome,
-        USER: kasmUser,
-        LOGNAME: kasmUser,
-        DISPLAY: ":1",
-        LANG: process.env.LANG || "C.UTF-8",
-        PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath,
-      },
-    });
-    xfceRunning = true;
-    console.log(`XFCE: KasmVNC starting on 127.0.0.1:${kasmPort} (route ${xfcePath}, password = OPENCODE_PASSWORD)`);
-    xfce.once("error", (error) => {
-      xfceRunning = false;
-      console.error(`XFCE: gagal start: ${error.message}`);
-    });
-    xfce.once("exit", (code, signal) => {
-      xfceRunning = false;
-      if (stopping) return;
-      console.error(`XFCE: proses keluar (code=${code}, signal=${signal}). Restart dalam 3 detik...`);
-      setTimeout(startDesktop, 3000);
-    });
-  });
-}
-
-/**
- * Picu install desktop malas (sekali per proses gateway). Dipakai handler
- * /xfce saat stack belum terpasang: user mendapat 503 "sedang diinstall",
- * dan setelah script selesai desktop langsung distart.
- */
-function triggerDesktopInstall(): void {
-  if (desktopInstalling) return;
-  const script = path.join(projectRoot, "scripts", "install-desktop.sh");
-  if (!fs.existsSync(script)) {
-    console.error(`XFCE: scripts/install-desktop.sh tidak ditemukan di ${script}`);
-    return;
-  }
-  desktopInstalling = true;
-  console.log("XFCE: menginstall stack desktop (pertama kali; bisa beberapa menit)...");
-  const child = spawn("sh", [script], {
-    cwd: projectRoot,
-    env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath },
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-  child.once("error", (error) => {
-    desktopInstalling = false;
-    console.error(`XFCE: gagal menjalankan install-desktop.sh: ${error.message}`);
-  });
-  child.once("exit", (code, signal) => {
-    desktopInstalling = false;
-    if (code === 0) {
-      console.log("XFCE: install desktop selesai; menjalankan KasmVNC");
-      startDesktop();
-    } else {
-      console.error(
-        `XFCE: install desktop gagal (code=${code}, signal=${signal}); /xfce tetap tidak tersedia, kunjungi lagi untuk mencoba ulang`,
-      );
-    }
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1751,8 +1516,8 @@ function triggerDesktopInstall(): void {
 //   });
 // ---------------------------------------------------------------------------
 
-registerRoute("GET", "/api/selfinstall/status", (_req, res) => {
-  sendJson(res, 200, selfInstallStatus());
+registerRoute("GET", "/api/gateway/status", (_req, res) => {
+  sendJson(res, 200, gatewayStatus());
 });
 
 registerRoute("GET", "/api/proxy/status", (_req, res) => {
@@ -1822,29 +1587,9 @@ registerRoute("POST", "/api/nvidia/config", async (req, res) => {
 });
 
 function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
-  const st = selfInstallStatus() as {
-    ready: boolean;
-    installing: boolean;
-    selfinstall: { skipped: boolean; baseReady: boolean };
-    desktop: { enabled: boolean; installed: boolean; running: boolean; installing: boolean };
-    checkedAt: string;
-  };
-  const badge = st.ready ? "READY" : st.installing ? "SEDANG DIINSTALL" : "BELUM READY";
-  const color = st.ready ? "#15803d" : st.installing ? "#b45309" : "#b91c1c";
-  const baseText = st.selfinstall.skipped
-    ? "Dilewati (SELFINSTALL_SKIP=1)"
-    : st.selfinstall.baseReady
-      ? "Selesai"
-      : "Belum selesai";
-  const deskText = !st.desktop.enabled
-    ? "Nonaktif (SELFINSTALL_DESKTOP=0)"
-    : st.desktop.installing
-      ? "Sedang diinstall..."
-      : st.desktop.installed
-        ? st.desktop.running
-          ? "Terinstall & berjalan"
-          : "Terinstall, belum berjalan"
-        : "Belum terinstall (otomatis saat /xfce pertama diakses)";
+  const st = gatewayStatus() as { ready: boolean; checkedAt: string };
+  const badge = st.ready ? "READY" : "BELUM READY";
+  const color = st.ready ? "#15803d" : "#b91c1c";
   // (Form pengaturan dihapus: nilai runtime hardcoded, lihat loadGatewaySettings.)
   const cst = cdpStatus() as { enabled: boolean; state: string };
   const cdpText = !cst.enabled
@@ -1882,10 +1627,9 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `h1{font-size:20px;margin:0 0 4px}.badge{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:700;color:#fff;background:${color}}` +
     `p{color:#9ca3af;font-size:14px}table{width:100%;font-size:14px;border-collapse:collapse}td{padding:6px 0}td:first-child{color:#9ca3af}a{color:#60a5fa}` +
     `</style></head><body><div class="card"><h1>opencweb-gateway</h1>` +
-    `<p>Status self-install instance ini</p>` +
+    `<p>Status gateway &amp; layanan</p>` +
     `<p><span id="badge" class="badge" style="background:${color}">${badge}</span></p>` +
-    `<table><tr><td>Self-install dasar (apt+npm)</td><td id="base">${baseText}</td></tr>` +
-    `<tr><td>Desktop XFCE/KasmVNC</td><td id="desk">${deskText}</td></tr>` +
+    `<table>` +
     `<tr><td>CDP engine (Moli)</td><td id="cdpstate">${cdpText}</td></tr>` +
     `<tr><td>Terakhir dicek</td><td id="at">${st.checkedAt}</td></tr></table>` +
     `<h3 style="margin:18px 0 6px;font-size:15px">Proxy OpenCode (VLESS)</h3>` +
@@ -1904,7 +1648,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<table><tr><td>Backup terakhir</td><td id="dbstate">${dbText}</td></tr></table>` +
     `<p><button id="dbBackupBtn" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Backup Sekarang</button> <button id="dbRestoreBtn" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Restore dari GitHub</button> <span id="dbMsg"></span></p>` +
     `<p style="font-size:12px">Backup = snapshot DB (gzip) ke branch backup di repo GitHub via GH_TOKEN platform. Restore menimpa DB saat ini (salinan lama disimpan dulu di data/backups/pre-restore-…).</p>` +
-    `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a> · <a href="/logout">Logout</a></p></div>` +
+    `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/logout">Logout</a></p></div>` +
     `<script>(function(){var proxyDirty=false;` +
     `async function refreshProxy(){try{var r=await fetch('/api/proxy/status');var s=await r.json();` +
     `document.getElementById('proxystate').textContent=s.enabled?('AKTIF via '+(s.target||'-')):(s.configured?('Nonaktif (tersimpan: '+(s.target||'-')+')'):'Belum diatur');` +
@@ -1940,11 +1684,9 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `try{var r=await fetch('/api/db/restore',{method:'POST'});if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
     `var s=await r.json().catch(function(){return {};});if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
     `msg.textContent='Restore selesai.';refreshDb();}catch(e){msg.textContent='Error: '+e.message;}});` +
-    `async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
-    `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
-    `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
-    `document.getElementById('base').textContent=s.selfinstall.skipped?'Dilewati (SELFINSTALL_SKIP=1)':(s.selfinstall.baseReady?'Selesai':'Belum selesai');` +
-    `document.getElementById('desk').textContent=!s.desktop.enabled?'Nonaktif (SELFINSTALL_DESKTOP=0)':(s.desktop.installing?'Sedang diinstall...':(s.desktop.installed?(s.desktop.running?'Terinstall & berjalan':'Terinstall, belum berjalan'):'Belum terinstall (otomatis saat /xfce pertama diakses)'));` +
+    `async function f(){try{var r=await fetch('/api/gateway/status');var s=await r.json();` +
+    `var b=document.getElementById('badge');b.textContent=s.ready?'READY':'BELUM READY';` +
+    `b.style.background=s.ready?'#15803d':'#b91c1c';` +
     `if(s.cdp){var dc=s.cdp;document.getElementById('cdpstate').textContent=!dc.enabled?'Nonaktif (SELFINSTALL_CDP=0)':(dc.state==='ready'?'Siap (Moli terpasang)':(dc.state==='provisioning'?'Sedang diinstall...':(dc.state==='error'?'Gagal install (lihat log gateway)':'Belum terinstall (otomatis saat /cdp pertama diakses)')));}` +
     `document.getElementById('at').textContent=s.checkedAt;}catch(e){}}` +
     `document.getElementById('proxyEnabled').addEventListener('change',function(){proxyDirty=true;});` +
@@ -2140,7 +1882,7 @@ registerRoute("GET", "/api/gateway/info", (_req, res) => {
     dataHome,
     db: dbStatus(),
     xray: xrayStatus(),
-    selfinstall: selfInstallStatus(),
+    cdp: cdpStatus(),
     routes: routeList(),
   });
 });
@@ -2209,17 +1951,6 @@ registerRoute("GET", "/api/xray/status", (_req, res) => {
   sendJson(res, 200, st);
 });
 
-// Status desktop (tanpa secret): dipakai halaman "sedang diinstall" di /xfce untuk polling.
-registerRoute("GET", "/api/xfce/status", (_req, res) => {
-  const st = xfceStatus();
-  if (!hasGatewaySession(_req) && !passwordMatches(_req)) {
-    const { playwrightBrowsersPath: _p, ...pub } = st;
-    sendJson(res, 200, pub);
-    return;
-  }
-  sendJson(res, 200, st);
-});
-
 // Share-link VLESS untuk NekoBox. Mengandung UUID (secret) -> wajib Basic Auth.
 registerRoute("GET", "/api/xray/share", (req, res) => {
   if (!requirePassword(req, res)) return;
@@ -2253,10 +1984,6 @@ let xrayRunning = false;
 // Backoff respawn Xray: mulai 2 detik, digandakan tiap crash beruntun
 // sampai maksimum 30 detik; direset begitu satu proses bertahan >60s.
 let xrayRestartDelayMs = 2000;
-let xfce: ChildProcess | undefined;
-let xfceRunning = false;
-let desktopInstalling = false;
-let desktopStarting = false;
 let server: http.Server;
 let stopping = false;
 
@@ -2280,7 +2007,6 @@ function shutdown(signal: NodeJS.Signals): void {
   opencode?.kill(signal);
   killChild(xray, signal);
   killChild(proxySidecar, signal);
-  killChild(xfce, signal);
   setTimeout(() => process.exit(0), 1500).unref();
 }
 
@@ -2519,7 +2245,6 @@ function main(): void {
 
   const proxy = makeProxy(`http://127.0.0.1:${upstreamPort}`, "OpenCode");
   const xrayProxy = makeProxy(`http://127.0.0.1:${xrayPort}`, "Xray");
-  const xfceProxy = makeProxy(`http://127.0.0.1:${kasmPort}`, "XFCE/KasmVNC");
   const cdpProxy = makeProxy("http://127.0.0.1:9223", "CDP/Moli");
 
   // Proxy khusus /oc: dokumen HTML-nya disuntik script bootstrap yang
@@ -2783,14 +2508,13 @@ function main(): void {
     // Login = cookie session (/login) ATAU Basic Auth gateway yang sama.
     // Sengaja TIDAK digate di sini: /login + /logout (halaman login itu
     // sendiri), /readyz + /healthz (healthcheck platform),
-    // /api/xray/status + /api/xfce/status (smoke test tanpa secret),
-    // path Xray itu sendiri (client VLESS), /websockify (login KasmVNC
-    // sendiri), serta /oc & sisanya ke upstream (auth Basic OpenCode
+    // /api/xray/status (smoke test tanpa secret), path Xray itu sendiri
+    // (client VLESS), serta /oc & sisanya ke upstream (auth Basic OpenCode
     // sendiri yang menjaga).
     const gateMethod = (request.method || "GET").toUpperCase();
     const needsGate =
       pathname === "/" ||
-      (pathname.startsWith("/api/") && pathname !== "/api/xray/status" && pathname !== "/api/xfce/status") ||
+      (pathname.startsWith("/api/") && pathname !== "/api/xray/status") ||
       pathname === cdpPath ||
       pathname.startsWith(`${cdpPath}/`);
     if (needsGate && !hasGatewaySession(request) && !passwordMatches(request)) {
@@ -2930,39 +2654,6 @@ function main(): void {
       return;
     }
 
-    // --- Desktop XFCE/KasmVNC di /xfce ---
-    // Aset web KasmVNC relatif ("./assets/..."), jadi cukup strip prefix /xfce.
-    // WebSocket-nya memakai path absolut /websockify di origin root; itu
-    // ditangani khusus di handler "upgrade" di bawah.
-    // Pertama kali diakses (stack belum terinstall): picu install malas
-    // sekali jalan dan jawab 503 — JANGAN proxy, desktop-nya belum ada.
-    if (pathname === xfcePath || pathname.startsWith(`${xfcePath}/`)) {
-      if (!hasGatewaySession(request) && !requirePassword(request, response)) return;
-      if (!xfceEnabled) {
-        response.writeHead(503, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-        response.end("Desktop dinonaktifkan (SELFINSTALL_DESKTOP=0).\n");
-        return;
-      }
-      if (!desktopInstalled()) {
-        triggerDesktopInstall();
-        response.writeHead(503, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-        response.end(
-          "Desktop XFCE sedang diinstall otomatis (XFCE + KasmVNC + Chrome + Playwright).\n" +
-            "Proses ini bisa beberapa menit dan hanya sekali per instance. Pantau /api/xfce/status lalu muat ulang /xfce.\n",
-        );
-        return;
-      }
-      if (!xfceRunning) startDesktop();
-      if (pathname === xfcePath) {
-        response.writeHead(302, { location: `${xfcePath}/${rawSearch}` });
-        response.end();
-        return;
-      }
-      request.url = pathname.slice(xfcePath.length) + rawSearch;
-      xfceProxy.web(request, response);
-      return;
-    }
-
     const method = (request.method || "GET").toUpperCase();
     const found = findRoute(method, pathname);
     if (found) {
@@ -2992,28 +2683,6 @@ function main(): void {
     // Xray VLESS WebSocket: path dipertahankan persis (/xray), sesuai wsSettings.path di config Xray.
     if (pathname === xrayWsPath) {
       xrayProxy.ws(request, socket, head);
-      return;
-    }
-    // WebSocket KasmVNC selalu ke /websockify di root origin (path bawaan UI-nya).
-    // Di level gateway jalur ini tidak membawa Basic Auth (browser tidak
-    // mengirim header Authorization khusus untuk WebSocket) — perlindungannya
-    // adalah login KasmVNC itu sendiri, yang passwordnya sama dengan
-    // OPENCODE_PASSWORD (dibuat ensureDesktopPassword).
-    if (pathname === "/websockify") {
-      if (!xfceEnabled || !desktopInstalled()) {
-        socket.destroy();
-        return;
-      }
-      xfceProxy.ws(request, socket, head);
-      return;
-    }
-    if (pathname === xfcePath || pathname.startsWith(`${xfcePath}/`)) {
-      if (!xfceEnabled || !desktopInstalled()) {
-        socket.destroy();
-        return;
-      }
-      request.url = pathname.slice(xfcePath.length) + rawSearch || "/";
-      xfceProxy.ws(request, socket, head);
       return;
     }
     if (
@@ -3057,9 +2726,6 @@ function main(): void {
   });
 
   startXray();
-  // Mode boot: stack desktop sudah diinstall entrypoint (SELFINSTALL_DESKTOP=1),
-  // langsung nyalakan. Mode auto: start malas lewat rute /xfce.
-  if (desktopMode === "1") startDesktop();
 
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
@@ -3069,6 +2735,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus, nvidiaStatus, dbBackupStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, gatewayStatus, proxyStatus, cdpStatus, nvidiaStatus, dbBackupStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

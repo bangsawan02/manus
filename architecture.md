@@ -20,10 +20,10 @@ Urutan penanganan:
 3. **Proxy** (`http-proxy`, HTTP + WebSocket) ke OpenCode internal di
    `127.0.0.1:OPENCODE_PORT` (default 4096).
 
-Rute bawaan: `/` (halaman status self-install, bukan OpenCode),
-`/oc/*` (proxy strip-prefix ke OpenCode), `/cdp/*` (halaman status + WS CDP via engine Moli self-install), `/readyz` (readiness via cek internal `/api/info` memakai
+Rute bawaan: `/` (halaman status gateway, bukan OpenCode),
+`/oc/*` (proxy strip-prefix ke OpenCode), `/cdp/*` (halaman status + WS CDP via engine Moli, install runtime), `/readyz` (readiness via cek internal `/api/info` memakai
 kredensial server), `/healthz`, `/api/gateway/info`, `/api/routes`,
-`/api/selfinstall/status`, `/api/proxy/status` + `POST /api/proxy/config` (toggle proxy keluar OpenCode via VLESS eksternal), `/api/nvidia/status` + `POST /api/nvidia/config` (token NVIDIA NIM dari homepage), backup/restore DB OpenCode ke GitHub via `GH_TOKEN` (`POST /api/db/backup|restore`), `/api/db/status`, `POST /api/echo` (contoh pola POST), plus login gate cookie (POST `/login`) untuk homepage, dan integrasi Xray
+`/api/gateway/status`, `/api/proxy/status` + `POST /api/proxy/config` (toggle proxy keluar OpenCode via VLESS eksternal), `/api/nvidia/status` + `POST /api/nvidia/config` (token NVIDIA NIM dari homepage), backup/restore DB OpenCode ke GitHub via `GH_TOKEN` (`POST /api/db/backup|restore`), `/api/db/status`, `POST /api/echo` (contoh pola POST), plus login gate cookie (POST `/login`) untuk homepage, dan integrasi Xray
 sebagai proses samping.
 
 ### Xray VLESS di `/xray` (untuk NekoBox)
@@ -65,12 +65,12 @@ saja bisa ketinggalan transaksi yang masih di `-wal`. Hasil snapshot adalah
 satu file utuh yang ter-checkpoint. Folder `data/` di-exclude dari git dan
 dari build context Docker karena berisi riwayat sesi.
 
-## Root runtime dan boot-time self-install
+## Root runtime
 Gateway, OpenCode, dan Xray sama-sama berjalan sebagai root di dalam
 container (`USER root` di Dockerfile) — disengaja, bukan kelalaian:
-entrypoint membutuhkan root untuk `apt-get` saat boot, dan gateway
-men-spawn kedua child process secara langsung tanpa wrapper Proot
-maupun rootfs terpisah. Konsekuensinya, pemegang `OPENCODE_PASSWORD`
+gateway men-spawn kedua child process secara langsung tanpa wrapper
+Proot maupun rootfs terpisah, dan self-install malas CDP menulis ke
+folder data workspace. Konsekuensinya, pemegang `OPENCODE_PASSWORD`
 pada praktiknya punya akses root di dalam container; password yang
 kuat dan acak adalah kontrol utamanya.
 Transport Xray dapat dipilih lewat `XRAY_TRANSPORT` (`ws` default, atau
@@ -81,31 +81,21 @@ privat/loopback/link-local ke outbound `blackhole`
 Proses Xray yang keluar/crash di-respawn gateway dengan backoff
 (2 detik, digandakan sampai maks 30 detik, direset setelah bertahan
 >60 detik); saat shutdown yang disengaja respawn dimatikan.
-Desktop XFCE/KasmVNC tersedia sebagai **install runtime** di rute
-`/xfce` (`scripts/install-desktop.sh`, config di `xfce/`): mode
-`SELFINSTALL_DESKTOP=auto` (default) memasang stack secara malas saat
-akses pertama yang terautentikasi, mode `1` saat boot, mode `0` mati.
-Password KasmVNC user `kasm` disamakan persis dengan
-`OPENCODE_PASSWORD` dan dibuat gateway lewat stdin `kasmvncpasswd`
-tiap start (tanpa env/file plaintext baru). Xray/OpenCode tidak masuk
-pola ini — keduanya tetap baked saat build. Stack desktop berukuran
-orde GB dan sesi XFCE+Chrome itu berat: di instance 512 MB ala Manus
-hampir pasti tidak muat, dan kegagalan install sengaja tidak mematikan
-gateway (log + HTTP 503 di `/xfce`). Firefox tidak disertakan; browser
-desktopnya Chrome (amd64) / Chromium (arm64).
+Engine CDP (Moli) tersedia sebagai **install runtime** di rute `/cdp`
+(`scripts/install-cdp.sh`): mode `SELFINSTALL_CDP=auto` (default)
+memasang binary secara malas saat akses pertama, mode `1` saat boot,
+mode `0` mati. Xray dan OpenCode tidak masuk pola ini — keduanya tetap
+baked saat build. Gateway tidak menyediakan desktop grafis di dalam
+container; browser otomasi dipakai lewat CDP.
 
 Entrypoint runtime adalah `sh scripts/entrypoint.sh`: script itu
-menjalankan `scripts/selfinstall.sh` sekali di awal setiap instance
-lalu `exec node dist/server.js`. Self-install bersifat idempotent per
-instance (marker `/tmp/.opencweb-selfinstalled-<hash>`), daftarnya
-diatur env `SELFINSTALL_APT`/`SELFINSTALL_NPM`, dan kegagalannya tidak
-menggagalkan startup gateway. Script hanya di-COPY ke image pada layer
-terakhir Dockerfile — tidak dijalankan saat build — sehingga waktu
-publish praktis tidak bertambah; biayanya muncul di cold start pertama
-dan wajib muat di dalam batas startup platform (Cloud Run mengharuskan
-app listen di `$PORT` dalam 4 menit). Dependency utama aplikasi tidak
-pernah diinstall di sini: `npm ci` di Dockerfile-lah yang memasangnya
-ke image saat build.
+langsung `exec node dist/server.js`, jadi gateway listen begitu prosesnya
+jalan — tidak ada `apt`/`npm` yang ditunggu saat boot (Cloud Run
+mengharuskan app listen di `$PORT` dalam 4 menit). Install yang tersisa
+hanya yang malas dan terjadi setelah gateway siap: engine CDP lewat
+`scripts/install-cdp.sh` (di-COPY di layer terakhir Dockerfile).
+Dependency utama aplikasi selalu baked: `npm ci` di Dockerfile-lah yang
+memasangnya ke image saat build.
 
 ## Build
 Docker multi-stage dengan **satu kali `npm ci`**: stage build menjalankan
@@ -116,16 +106,15 @@ ke `cli/bin/`) — lalu `opencode --version` dijalankan sebagai bukti
 pengepasan itu aman. Stage runtime hanya menyalin `node_modules` hasil
 pangkasan + `dist/` dari stage build: **tidak ada `npm ci` di runtime
 stage, dan tidak ada `npm ci` saat cold start** — dependencies utama
-termasuk OpenCode baked ke image, sedangkan self-install runtime hanya
-untuk tool tambahan/desktop. Base image adalah Ubuntu 22.04 (Jammy)
+termasuk OpenCode baked ke image, sedangkan install runtime hanya
+engine CDP. Base image adalah Ubuntu 22.04 (Jammy)
 terpin digest (`mirror.gcr.io/library/ubuntu:22.04@sha256:...`) pada
 stage bersama `nodebase`, dengan Node.js 22 dari tarball resmi
 nodejs.org (versi + SHA-256 per arsitektur dipatok di Dockerfile;
 tag `node:*_jammy` sudah tidak diterbitkan Docker Hub untuk Node 22).
 Entrypoint runtime adalah
 `sh scripts/entrypoint.sh` (disalin di layer terakhir runtime stage)
-yang menjalankan self-install per instance lalu
-`exec node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
+yang langsung `exec node dist/server.js`. Untuk jalan tanpa Docker: `npm ci && npm run build &&
 npm start` dengan environment yang sama.
 
 ## Deployment dan persistensi
@@ -143,14 +132,8 @@ Xray (401 tanpa auth, link dengan auth), handshake WebSocket ke Xray
 melalui gateway, config transport `xhttp` dan routing block-private (keduanya
 lolos `xray run -test` pada binary v26.12.22 asli), serta pengepasan paket
 `@opencode/cli-*` dibuktikan dengan `opencode --version` tetap jalan.
-Perubahan self-install/respawn diverifikasi dengan `sh -n` kedua script,
-uji jalan `scripts/selfinstall.sh` di sandbox container (run pertama
-memasang `sudo`/`procps`/`git` dalam hitungan detik, run kedua no-op via
-marker, dan `sudo`/`ps`/`free`/`uptime`/`git` terverifikasi ada), serta
-`tsc --noEmit` dan `npm run build` yang bersih. Perubahan desktop
-diverifikasi sebatas `sh -n` semua script baru, `tsc` bersih, ketersediaan
-paket apt yang dipakai, dan smoke check di `scripts/test-docker.sh`
-(`/api/xfce/status` + HTTP 401 di `/xfce` tanpa auth, tanpa memicu
-install); E2E sesi XFCE membutuhkan host Docker asli (Codespace/VPS)
-dan belum dijalankan di sandbox agent.
+Perubahan respawn diverifikasi dengan `sh -n` pada script terkait, serta
+`tsc --noEmit` dan `npm run build` yang bersih. Rute CDP diuji lewat
+smoke check di `scripts/test-docker.sh`; E2E sesi CDP membutuhkan host
+Docker asli (Codespace/VPS).
 Build Docker diuji terpisah di host dengan Docker.

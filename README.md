@@ -15,11 +15,8 @@ opencweb/
 ├── server.ts               ← GATEWAY: spawn OpenCode + proxy + rute custom
 │                               (+ Xray VLESS di /xray)
 ├── scripts/copy-opencode-db.mjs  ← refresh snapshot DB dari OpenCode yang jalan
-├── scripts/entrypoint.sh         ← wrapper boot: self-install lalu exec node
-├── scripts/selfinstall.sh        ← install apt/npm tambahan tiap cold start
-├── scripts/install-desktop.sh    ← install XFCE/KasmVNC/Chrome/Playwright (runtime)
-├── scripts/xfce-start.sh         ← starter sesi KasmVNC user kasm
-├── xfce/                         ← config KasmVNC + xstartup XFCE untuk install-desktop
+├── scripts/entrypoint.sh         ← wrapper boot: exec node langsung (tanpa self-install)
+├── scripts/install-cdp.sh        ← install engine CDP (Moli) untuk rute /cdp (runtime)
 ├── Dockerfile              ← build production (multi-stage, dist/server.js);
 │                             base image dipin digest, menyertakan Xray-core (tanpa GUI)
 ├── package.json / package-lock.json
@@ -36,7 +33,7 @@ Arsitektur runtime:
 
 ```
 Browser ──► server.ts gateway (:3000)
-              │ /                  → halaman status self-install
+              │ /                  → halaman status gateway
               │ /oc/*              → proxy strip prefix ke OpenCode
               │ /cdp/*             → CDP (Moli per-sesi, self-install)
               │ rute custom cocok? → handler di server.ts
@@ -59,7 +56,7 @@ npm run build           # compile server.ts -> dist/server.js
 OPENCODE_PASSWORD='password-kuat' NODE_ENV=production npm start
 ```
 
-Buka `http://localhost:3000` untuk halaman status self-install; UI OpenCode ada di `http://localhost:3000/oc`, login Basic Auth user `opencode`.
+Buka `http://localhost:3000` untuk halaman status gateway; UI OpenCode ada di `http://localhost:3000/oc`, login Basic Auth user `opencode`.
 Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 (snapshot bawaan di workspace ini), OpenCode langsung memakainya.
 
@@ -92,12 +89,6 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `PUBLIC_HOST` | *(dari request)* | Host publik share-link; kosong = diturunkan dari `Host`/`X-Forwarded-Host` (publish Manus), env tetap menang bila diisi |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
 | `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
-| `SELFINSTALL_APT` | `sudo procps git` | Paket apt yang diinstall entrypoint saat boot instance (cold start) |
-| `SELFINSTALL_NPM` | *(kosong)* | Paket npm tambahan (mis. `cli@1.2.3`) yang diinstall ke `/workspace/selfinstall` saat boot |
-| `SELFINSTALL_SKIP` | *(kosong)* | `1` = lewati self-install boot sepenuhnya |
-| `SELFINSTALL_DESKTOP` | `auto` | Desktop `/xfce`: `1` = install saat boot, `auto` = install malas saat pertama diakses, `0` = nonaktif |
-| `KASMVNC_PORT` | `6901` | Port internal KasmVNC (loopback saja; publik hanya lewat `/xfce`) |
-| `PLAYWRIGHT_VERSION` | `1.66.1` | Versi npm `playwright` yang diinstall `install-desktop.sh` |
 
 ## Menjalankan dengan Docker
 
@@ -117,34 +108,20 @@ Di Docker, `OPENCODE_DATA_HOME=/workspace/data` (volume) sehingga DB persisten
 di luar image. Folder `data/` lokal sengaja di-exclude dari build context
 (`.dockerignore`) — snapshot DB di workspace **tidak** ikut ter-build ke image.
 
-## Self-install saat boot (cold start)
+## Boot tanpa self-install
 
-Entrypoint image adalah `scripts/entrypoint.sh`: ia menjalankan
-`scripts/selfinstall.sh` **sekali di awal setiap instance**, lalu
-`exec node dist/server.js` (gateway tetap PID 1 dan menerima SIGTERM
-langsung).
+Entrypoint image adalah `scripts/entrypoint.sh`: ia langsung
+`exec node dist/server.js`, jadi gateway jadi PID 1, menerima SIGTERM
+langsung, dan listen begitu prosesnya jalan (cold start tidak menunggu
+`apt`/`npm`). Tidak ada install apa pun saat boot.
 
-- Publish/build tidak menjalankan install ini — script hanya di-COPY ke
-  image (di layer terakhir Dockerfile, setelah semua `RUN` berat), jadi
-  waktu publish praktis tidak bertambah. Yang bertambah adalah cold
-  start pertama (untuk paket apt default kira-kira puluhan detik),
-  masih jauh di bawah batas startup platform (Cloud Run: 4 menit sampai
-  app listen di `$PORT`).
-- Isi install diatur env: `SELFINSTALL_APT` (default `sudo procps git`),
-  `SELFINSTALL_NPM` (default kosong), `SELFINSTALL_SKIP=1` untuk melewati
-  sepenuhnya. Install npm bila diisi masuk ke `/workspace/selfinstall`
-  dan binary-nya ditambahkan ke `PATH` sebelum gateway start.
-- Idempotent per instance lewat marker
-  `/tmp/.opencweb-selfinstalled-<hash daftar paket>`. Instance mati →
-  marker dan hasil install hilang (filesystem ephemeral) → cold start
-  berikutnya mengulang otomatis dari daftar yang sama.
-- Kegagalan install hanya dicatat sebagai peringatan di log; gateway
-  tetap start.
-- Dependency utama (`@opencode/cli`, `http-proxy`) **tidak** diinstall di
-  sini — sudah baked ke image saat docker build (`npm ci` di Dockerfile).
-  Jangan jalankan `npm ci` penuh saat boot: lambat, butuh network, dan
-  berisiko menembus batas startup. Yang diinstall di sini hanya tool
-  tambahan yang memang tidak ada di base image.
+Install yang tersisa bersifat **malas dan terjadi setelah gateway siap**:
+engine CDP (Moli) untuk rute `/cdp` dipasang `scripts/install-cdp.sh`
+pada akses pertama (`SELFINSTALL_CDP=auto`, default), atau saat boot bila
+di-set `1`, atau tidak sama sekali bila `0`.
+
+Dependency utama (`@opencode/cli`, `http-proxy`) sudah baked ke image saat
+docker build (`npm ci` di Dockerfile) — tidak ada `npm ci` di runtime.
 
 ## Test build Dockerfile di GitHub Codespaces
 
@@ -163,40 +140,6 @@ Stop/delete Codespace setelah selesai supaya tidak boros menit.
 Catatan: sandbox agent pada umumnya tidak bisa menjalankan daemon Docker,
 sedangkan Codespace bisa — itu sebabnya test build dilakukan di sini.
 
-## Desktop XFCE di `/xfce`
-
-Desktop XFCE (via KasmVNC) tersedia di rute **`/xfce`** — stack-nya
-(XFCE, KasmVNC, Chrome, Playwright) **diinstall saat runtime** oleh
-`scripts/install-desktop.sh`, bukan dibakar ke image. Xray dan OpenCode
-sengaja tidak termasuk pola ini: keduanya tetap baked ke image saat
-docker build dan tidak pernah diinstall ulang oleh self-install.
-
-- **Pemicu**: default `SELFINSTALL_DESKTOP=auto` — kunjungan pertama ke
-  `/xfce` (setelah Basic Auth) menjalankan install sekali per instance;
-  selama proses berlangsung rute menjawab `503` dan progresnya bisa
-  dipantau di `GET /api/xfce/status`. `SELFINSTALL_DESKTOP=1` memasang
-  stack ini saat boot instance. `SELFINSTALL_DESKTOP=0` menonaktifkan
-  desktop sepenuhnya.
-- **Login**: rute `/xfce` meminta Basic Auth yang sama dengan OpenCode,
-  dan password KasmVNC user `kasm` **sama persis** dengan
-  `OPENCODE_PASSWORD` (gateway membuatnya lewat stdin `kasmvncpasswd`
-  tiap desktop distart — tidak disimpan plaintext di env/file).
-  KasmVNC sendiri hanya listen di `127.0.0.1:<KASMVNC_PORT>`; publik
-  hanya bisa masuk lewat rute gateway `/xfce`.
-- **Isi stack**: `xfce4` + `xfce4-taskmanager` + `xfce4-terminal` +
-  `dbus-x11`, KasmVNC `.deb` resmi (versi + SHA-256 dipatok di script),
-  Google Chrome `.deb` resmi di amd64 (Debian `chromium` di arm64), dan
-  npm `playwright` + browser Chromium-nya
-  (`PLAYWRIGHT_BROWSERS_PATH`, default `/workspace/selfinstall/ms-playwright`).
-- ⚠️ **Kebutuhan sumber daya**: total unduhan stack ini orde >1 GB dan
-  sesi XFCE+Chrome itu berat. Spesifikasi instance Manus Autoscale/
-  Reserved (1 vCPU, 512 MB RAM, filesystem runtime in-memory) hampir
-  pasti tidak mencukupi — install di sana berisiko gagal/OOM dan
-  menembus batas startup. Perlakuannya: kegagalan install hanya dicatat
-  di log dan rute tetap `503` (gateway tidak ikut mati). Desktop ini
-  realistis di Docker host mesin sendiri, VPS, atau Cloud Run dengan
-  memori yang memadai.
-
 ## Test build Dockerfile
 
 Workflow GitHub Actions (`.github/workflows/docker-build.yml`) telah
@@ -211,8 +154,8 @@ Rute bawaan di `server.ts`:
 
 | Method | Rute | Jawaban |
 |---|---|---|
-| GET/HEAD | `/` | Halaman status self-install (ready/belum, auto-refresh) |
-| GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
+| GET/HEAD | `/` | Halaman status gateway (auto-refresh) |
+| GET | `/api/gateway/status` | Status ringkas gateway JSON (+ CDP) |
 | GET | `/api/proxy/status` | Status proxy keluar OpenCode (tanpa URI/secret) |
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
 | GET | `/api/nvidia/status` | Status koneksi NVIDIA NIM (token ter-masking) |
@@ -364,7 +307,7 @@ Container **sengaja berjalan sebagai root** (`USER root` di Dockerfile):
 gateway, OpenCode, dan Xray adalah proses root di dalam container
 namespace. Ini keputusan praktis, bukan kelalaian:
 
-- Boot-time self-install (`scripts/selfinstall.sh`) membutuhkan root
+- Proses di dalam container berjalan sebagai root
   untuk `apt-get` saat instance baru lahir.
 - Gateway men-spawn OpenCode dan Xray sebagai child process langsung
   (tanpa Proot, tanpa rootfs terpisah).
@@ -375,9 +318,8 @@ lewat shell/coding agent. Perlindungannya adalah password yang kuat dan
 acak, TLS yang diterminasi platform di depan gateway,
 `XRAY_BLOCK_PRIVATE=true`, dan UUID Xray yang disimpan `0600` atau
 dipin lewat secret env — bukan batasan user di dalam container.
-Desktop XFCE/KasmVNC tersedia sebagai install runtime opsional di
-`/xfce` (bukan baked — lihat bagian Desktop XFCE); Firefox tidak
-disertakan, browser desktopnya Chrome/Chromium.
+Browser otomasi disediakan lewat rute CDP `/cdp` (engine Moli), bukan
+desktop grafis di dalam container.
 
 ## Keamanan
 

@@ -9,7 +9,7 @@
 # ringan (satu binary ~belasan MB, bukan Chromium seutuhnya).
 #
 # Pemicu install (salah satu):
-# - Boot instance, bila SELFINSTALL_CDP=1 (dipanggil selfinstall.sh).
+# - Boot instance, bila SELFINSTALL_CDP=1 (dipanggil entrypoint.sh).
 # - Lazily saat rute /cdp pertama kali diakses (server.ts mem-spawn script
 #   ini sekali; request saat provisioning dijawab 503 "belum siap").
 #   Default untuk SELFINSTALL_CDP adalah "auto" = hanya jalur malas ini;
@@ -56,6 +56,7 @@ mkdir -p "$BIN_DIR"
 if works "$BIN"; then
   log "binary sudah ada: $BIN"
   touch "$MARKER"
+  touch "$CDP_HOME/.installed"
   exit 0
 fi
 
@@ -92,4 +93,5 @@ if ! works "$BIN"; then
 fi
 
 touch "$MARKER"
+touch "$CDP_HOME/.installed"
 log "selesai: $($BIN --version 2>/dev/null | head -1 || $BIN version 2>/dev/null | head -1) di $BIN"
