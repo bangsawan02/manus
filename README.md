@@ -171,6 +171,9 @@ Rute bawaan di `server.ts`:
 | GET | `/cdp/json/version` | Version JSON dengan `webSocketDebuggerUrl` publik |
 | WS | `/cdp/devtools/browser` | CDP WebSocket per-sesi (Bearer/`access_token`, `keep_alive`) |
 | WS | `/cdp/browser-run/devtools/browser` | Alias path Cloudflare Browser Run |
+| GET | `/ssh` | Halaman perintah SSH Termux (websocat ProxyCommand) — **wajib login** |
+| GET | `/ssh/health` | Status SSH JSON (state dropbear, port, sesi aktif) |
+| WS | `/ssh` | SSH-over-WebSocket ke dropbear loopback (Bearer/`access_token`) |
 | GET | `/readyz` | Cek upstream `/api/info` (dipakai healthcheck platform) |
 | GET | `/healthz` | Liveness gateway |
 | GET | `/api/gateway/info` | Info gateway + status DB + daftar rute |
@@ -300,6 +303,34 @@ IP privat/loopback/link-local lewat routing rule ke outbound `blackhole`,
 sehingga pemegang UUID tidak bisa memakai server ini untuk memindai
 layanan internal. Set `XRAY_BLOCK_PRIVATE=false` hanya bila akses LAN
 memang disengaja.
+
+## SSH di `/ssh` (SSH-over-WebSocket untuk Termux)
+
+Gateway men-spawn **dropbear** di loopback (`127.0.0.1:2223`, host key
+persist di `data/ssh/`, dibuat otomatis saat boot) dan menjembatani
+WebSocket `/ssh` ↔ soket TCP dropbear. Host publik hanya meneruskan
+HTTP/WebSocket, jadi klien SSH dari Termux membungkus transport-nya
+dengan websocat sebagai `ProxyCommand`:
+
+```
+# di Termux, sekali saja:
+pkg install -y websocat openssh
+
+ssh -o "ProxyCommand=websocat -b - 'wss://<host>/ssh?access_token=<OPENCODE_PASSWORD>'" \
+    -o StrictHostKeyChecking=accept-new -p 2223 root@127.0.0.1
+```
+
+Halaman `GET /ssh` (wajib login, sama seperti `/xray`) menampilkan
+perintah siap salin untuk host yang sedang dipakai. Akun SSH adalah
+`root` dengan password yang sama dengan `OPENCODE_PASSWORD` (diset
+gateway saat boot bila proses berjalan sebagai root) — pemegang
+password gateway memang sudah root-equivalent di container ini
+(lihat bagian Root container). Status dropbear ada di `GET /ssh/health`
+dan `GET /api/gateway/status` (`ssh.state`).
+
+Tanpa binary `dropbear` di image, rute ini menonaktifkan diri dengan
+aman (`state: "unavailable"`, halaman tetap tampil, upgrade ditolak
+503). Dockerfile runtime memasang paket `dropbear-bin` untuk ini.
 
 ## Root container (by design)
 

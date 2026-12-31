@@ -22,7 +22,7 @@ import * as https from "node:https";
 import * as net from "node:net";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import type { Duplex } from "node:stream";
 import httpProxy from "http-proxy";
 
@@ -82,6 +82,8 @@ interface GatewaySettings {
   xrayEnabled: boolean;
   xrayTransport: string;
   xrayBlockPrivate: boolean;
+  sshEnabled: boolean;
+  sshPort: number;
 }
 
 // (Tidak ada file settings.json: nilai runtime hardcoded, lihat loadGatewaySettings.)
@@ -101,6 +103,8 @@ function loadGatewaySettings(): GatewaySettings {
     xrayEnabled: true,
     xrayTransport: "ws",
     xrayBlockPrivate: true,
+    sshEnabled: true,
+    sshPort: 2223,
   };
 }
 
@@ -287,8 +291,8 @@ const dynamicDefs: DynamicRouteDef[] = [];
 const dynamicFile = path.join(dataHome, "dynamic-routes.json");
 type AnyProxy = ReturnType<typeof httpProxy.createProxyServer>;
 const dynamicProxyCache = new Map<string, AnyProxy>();
-const DYNAMIC_RESERVED_EXACT = new Set(["/", "/oc", "/cdp", "/xray", "/readyz", "/healthz", "/login", "/logout", "/api/routes"]);
-const DYNAMIC_RESERVED_PREFIXES = ["/oc/", "/cdp/", "/api/routes/"];
+const DYNAMIC_RESERVED_EXACT = new Set(["/", "/oc", "/cdp", "/ssh", "/xray", "/readyz", "/healthz", "/login", "/logout", "/api/routes"]);
+const DYNAMIC_RESERVED_PREFIXES = ["/oc/", "/cdp/", "/ssh/", "/api/routes/"];
 
 function substituteDeep(value: unknown, params: Params, query: URLSearchParams): unknown {
   if (typeof value === "string") {
@@ -1479,6 +1483,328 @@ function tokenValueMatches(provided: string, expected: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// ---------------------------------------------------------------------------
+// SSH di /ssh — SSH-over-WebSocket ke dropbear loopback (127.0.0.1:sshPort).
+//
+// Host publik gateway hanya meneruskan HTTP/WebSocket, jadi klien SSH
+// biasa (Termux) tidak bisa langsung TCP ke container. Jalurnya:
+//   Termux: ssh -o ProxyCommand="websocat -b - 'wss://<host>/ssh?access_token=…'"
+//           root@127.0.0.1 -p 2223
+// websocat membungkus aliran byte SSH menjadi frame WebSocket; handler
+// upgrade di bawah memvalidasi akses gateway (sama seperti CDP) lalu
+// menjembatani frame <-> soket TCP ke dropbear. Akun SSH: root dengan
+// password gateway (pemegang OPENCODE_PASSWORD memang root-equivalent di
+// container root ini — lihat README "Root container").
+// Tanpa root di Android, attach dari server ini hanya bisa ke proses
+// se-uid/debuggable/Gadget — batas ptrace Android, bukan batas rute ini.
+// ---------------------------------------------------------------------------
+const sshPath = "/ssh";
+let sshEnabled = gatewaySettings.sshEnabled;
+const sshPort = gatewaySettings.sshPort;
+const sshDir = path.join(dataHome, "ssh");
+const sshHostKeyPath = path.join(sshDir, "dropbear_ed25519_host_key");
+let sshChild: ChildProcess | undefined;
+let sshState = "stopped"; // stopped | starting | running | unavailable | error | disabled
+let sshRestartDelayMs = 2000;
+let sshConnections = 0;
+
+function sshBinaryPath(): string | null {
+  const candidates = [
+    "/usr/sbin/dropbear",
+    "/usr/bin/dropbear",
+    "/data/data/com.termux/files/usr/sbin/dropbear",
+  ];
+  return candidates.find((c) => fs.existsSync(c)) ?? null;
+}
+
+function sshStatus(): Record<string, unknown> {
+  return {
+    enabled: sshEnabled,
+    state: sshState,
+    port: sshPort,
+    binary: sshBinaryPath(),
+    hostKeyExists: fs.existsSync(sshHostKeyPath),
+    activeConnections: sshConnections,
+  };
+}
+
+function ensureSshSetup(): boolean {
+  try {
+    fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return false;
+  }
+  if (!fs.existsSync(sshHostKeyPath)) {
+    const keygen =
+      ["/usr/sbin/dropbearkey", "/usr/bin/dropbearkey"].find((c) => fs.existsSync(c)) ?? null;
+    if (!keygen) return false;
+    try {
+      execFileSync(keygen, ["-t", "ed25519", "-f", sshHostKeyPath], { stdio: "ignore" });
+    } catch (err) {
+      console.error(`SSH: gagal membuat host key: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+    try {
+      fs.chmodSync(sshHostKeyPath, 0o600);
+    } catch {
+      // abaikan
+    }
+  }
+  // Password SSH root = password gateway. Hanya bila proses root (container
+  // memang root); di luar itu biarkan apa adanya dan dropbear akan menolak
+  // login password sampai user root diset manual.
+  try {
+    if (typeof process.getuid === "function" && process.getuid() === 0 && password) {
+      execFileSync("chpasswd", { input: `root:${password}\n`, stdio: ["pipe", "ignore", "ignore"] });
+    }
+  } catch {
+    // chpasswd tidak ada/gagal — login password mungkin tidak tersedia
+  }
+  return true;
+}
+
+function startSshDaemon(): void {
+  if (!sshEnabled) {
+    sshState = "disabled";
+    return;
+  }
+  if (sshChild) return;
+  const bin = sshBinaryPath();
+  if (!bin || !ensureSshSetup()) {
+    sshState = "unavailable";
+    console.error("SSH: dropbear tidak tersedia di container (paket dropbear-bin belum terpasang) — rute /ssh menonaktifkan diri (503)");
+    return;
+  }
+  try {
+    fs.mkdirSync("/run/dropbear", { recursive: true });
+  } catch {
+    // direktori privilege-separation; abaikan bila sudah ada/tidak bisa dibuat
+  }
+  sshState = "starting";
+  sshChild = spawn(
+    bin,
+    ["-F", "-E", "-p", `127.0.0.1:${sshPort}`, "-r", sshHostKeyPath],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  const child = sshChild;
+  child.stderr?.on("data", (d: Buffer) => {
+    const line = String(d).trim();
+    if (line) console.error(`SSH: ${line}`);
+  });
+  child.once("spawn", () => {
+    sshState = "running";
+    sshRestartDelayMs = 2000;
+    console.log(`SSH: dropbear listen di 127.0.0.1:${sshPort} (via /ssh WebSocket)`);
+  });
+  child.once("exit", (code, signal) => {
+    if (sshChild === child) sshChild = undefined;
+    if (stopping) {
+      sshState = "stopped";
+      return;
+    }
+    sshState = "error";
+    const delayMs = sshRestartDelayMs;
+    sshRestartDelayMs = Math.min(sshRestartDelayMs * 2, 30000);
+    console.error(`SSH: dropbear keluar (code=${code}, signal=${signal}); restart dalam ${delayMs} ms`);
+    setTimeout(startSshDaemon, delayMs).unref?.();
+  });
+}
+
+function wsSendFrame(socket: Duplex, opcode: number, payload: Buffer): void {
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  try {
+    socket.write(Buffer.concat([header, payload]));
+  } catch {
+    // soket sudah mati
+  }
+}
+
+function handleSshUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer, url: URL): void {
+  const reject = (status: number, body: Record<string, unknown>): void => {
+    try {
+      socket.write(
+        `HTTP/1.1 ${status}\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n${JSON.stringify(body)}`,
+      );
+    } catch {
+      // soket sudah mati
+    }
+    socket.destroy();
+  };
+  if (!sshEnabled) {
+    reject(503, { error: "SSH dinonaktifkan (sshEnabled=false)", ssh: sshStatus() });
+    return;
+  }
+  const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  const queryToken = url.searchParams.get("access_token") || "";
+  if (!passwordMatches(req) && !tokenValueMatches(bearer, password) && !tokenValueMatches(queryToken, password)) {
+    reject(401, {
+      error: "Unauthorized: gunakan Authorization: Bearer <OPENCODE_PASSWORD> atau ?access_token=<OPENCODE_PASSWORD>",
+    });
+    return;
+  }
+  const key = req.headers["sec-websocket-key"];
+  if (typeof key !== "string" || !key) {
+    reject(400, { error: "Header Sec-WebSocket-Key hilang" });
+    return;
+  }
+  if (!sshChild) startSshDaemon();
+  if (!sshBinaryPath()) {
+    reject(503, { error: "dropbear tidak terpasang di container (SSH tidak tersedia)", ssh: sshStatus() });
+    return;
+  }
+
+  // Handshake WebSocket (RFC 6455) — klien (websocat) menunggu ini dulu.
+  const accept = crypto.createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+  try {
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+  } catch {
+    socket.destroy();
+    return;
+  }
+
+  const tcp = net.connect(sshPort, "127.0.0.1");
+  let tcpOpen = false;
+  let closed = false;
+  let buffer: Buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+  let fragOpcode = 0;
+  let fragChunks: Buffer[] = [];
+
+  const cleanup = (): void => {
+    if (closed) return;
+    closed = true;
+    sshConnections = Math.max(0, sshConnections - 1);
+    try {
+      tcp.destroy();
+    } catch {
+      // sudah mati
+    }
+  };
+  const deliver = (bytes: Buffer): void => {
+    if (bytes.length && tcpOpen && !tcp.destroyed) tcp.write(bytes);
+  };
+  const processBuffer = (): void => {
+    for (;;) {
+      if (buffer.length < 2) return;
+      const b0 = buffer[0];
+      const b1 = buffer[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buffer.length < offset + 2) return;
+        len = buffer.readUInt16BE(offset);
+        offset += 2;
+      } else if (len === 127) {
+        if (buffer.length < offset + 8) return;
+        const bigLen = buffer.readBigUInt64BE(offset);
+        if (bigLen > BigInt(16 * 1024 * 1024)) {
+          socket.destroy();
+          cleanup();
+          return;
+        }
+        len = Number(bigLen);
+        offset += 8;
+      }
+      if (!masked) {
+        socket.destroy();
+        cleanup();
+        return;
+      }
+      if (buffer.length < offset + 4 + len) return;
+      const maskKey = buffer.subarray(offset, offset + 4);
+      offset += 4;
+      const payload = Buffer.from(buffer.subarray(offset, offset + len));
+      for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i % 4];
+      buffer = buffer.subarray(offset + len);
+      if (opcode === 0x8) {
+        wsSendFrame(socket, 0x8, Buffer.alloc(0));
+        tcp.end();
+        socket.end();
+        cleanup();
+        return;
+      }
+      if (opcode === 0x9) {
+        wsSendFrame(socket, 0xa, payload);
+        continue;
+      }
+      if (opcode === 0xa) continue;
+      if (opcode === 0x0) {
+        fragChunks.push(payload);
+        if (fin) {
+          deliver(Buffer.concat(fragChunks));
+          fragChunks = [];
+          fragOpcode = 0;
+        }
+        continue;
+      }
+      if (opcode === 0x1 || opcode === 0x2) {
+        fragOpcode = opcode;
+        if (fin) {
+          deliver(payload);
+        } else {
+          fragChunks = [payload];
+        }
+        continue;
+      }
+      socket.destroy();
+      cleanup();
+      return;
+    }
+  };
+
+  tcp.once("connect", () => {
+    tcpOpen = true;
+    sshConnections += 1;
+    if (buffer.length) processBuffer();
+  });
+  tcp.on("data", (chunk: Buffer) => wsSendFrame(socket, 0x2, chunk));
+  tcp.once("error", () => {
+    wsSendFrame(socket, 0x8, Buffer.alloc(0));
+    socket.end();
+    cleanup();
+  });
+  tcp.once("close", () => {
+    if (!closed) {
+      wsSendFrame(socket, 0x8, Buffer.alloc(0));
+      try {
+        socket.end();
+      } catch {
+        // sudah mati
+      }
+      cleanup();
+    }
+  });
+  socket.on("data", (chunk: Buffer) => {
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    if (tcpOpen) processBuffer();
+  });
+  socket.once("close", cleanup);
+  socket.once("error", cleanup);
+}
+
 function cdpWsBase(req: http.IncomingMessage): string {
   const host =
     firstHeader(req.headers["x-forwarded-host"]) || firstHeader(req.headers.host) || "";
@@ -1499,6 +1825,7 @@ function gatewayStatus(): Record<string, unknown> {
   return {
     ready: true,
     cdp: cdpStatus(),
+    ssh: sshStatus(),
     checkedAt: new Date().toISOString(),
   };
 }
@@ -2007,6 +2334,7 @@ function shutdown(signal: NodeJS.Signals): void {
   opencode?.kill(signal);
   killChild(xray, signal);
   killChild(proxySidecar, signal);
+  killChild(sshChild, signal);
   setTimeout(() => process.exit(0), 1500).unref();
 }
 
@@ -2538,7 +2866,9 @@ function main(): void {
       pathname === "/" ||
       (pathname.startsWith("/api/") && pathname !== "/api/xray/status") ||
       pathname === cdpPath ||
-      pathname.startsWith(`${cdpPath}/`);
+      pathname.startsWith(`${cdpPath}/`) ||
+      pathname === sshPath ||
+      pathname.startsWith(`${sshPath}/`);
     if (needsGate && !hasGatewaySession(request) && !passwordMatches(request)) {
       const accept = String(request.headers.accept || "");
       if ((gateMethod === "GET" || gateMethod === "HEAD") && accept.includes("text/html")) {
@@ -2683,6 +3013,73 @@ function main(): void {
       return;
     }
 
+    // --- SSH di /ssh: halaman perintah Termux + health -------------------
+    // Transport SSH sungguhannya lewat upgrade WebSocket /ssh (handler
+    // khusus di bawah) ke dropbear loopback. Halaman ini wajib login
+    // (sudah digate needsGate di atas) karena perintahnya memuat
+    // access_token = OPENCODE_PASSWORD, sama seperti halaman /xray
+    // yang memuat UUID.
+    if (pathname === sshPath || pathname.startsWith(`${sshPath}/`)) {
+      if (!sshEnabled) {
+        sendJson(response, 503, { error: "SSH dinonaktifkan (sshEnabled=false)", ssh: sshStatus() });
+        return;
+      }
+      const sshSub = pathname.slice(sshPath.length) || "/";
+      const sshMethod = (request.method || "GET").toUpperCase();
+      if (sshMethod === "GET" && sshSub === "/health") {
+        sendJson(response, 200, {
+          status: "ok",
+          ssh: sshStatus(),
+          wsEndpoint: `${cdpWsBase(request)}${sshPath}`,
+          auth: "Authorization: Bearer <OPENCODE_PASSWORD> atau ?access_token=<OPENCODE_PASSWORD>",
+        });
+        return;
+      }
+      if (sshMethod === "GET" && sshSub === "/") {
+        const escSsh = (s: string): string =>
+          s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+        const wsUrl = `${cdpWsBase(request)}${sshPath}?access_token=${encodeURIComponent(password)}`;
+        const sshCmd =
+          `ssh -o "ProxyCommand=websocat -b - '${wsUrl}'" ` +
+          `-o StrictHostKeyChecking=accept-new -p ${sshPort} root@127.0.0.1`;
+        const stateLabel = sshState === "running"
+          ? "Siap (dropbear berjalan)"
+          : sshState === "unavailable"
+            ? "Tidak tersedia (dropbear belum terpasang di container)"
+            : `Status: ${sshState}`;
+        const html = `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>SSH — opencweb-gateway</title><style>` +
+          `body{font-family:system-ui,sans-serif;background:#0b1220;color:#e5e7eb;display:flex;min-height:100vh;margin:0}` +
+          `.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:28px 32px;max-width:720px;width:92%;margin:auto}` +
+          `h1{font-size:20px;margin:0 0 4px}code{background:#0b1220;border:1px solid #1f2937;border-radius:6px;padding:2px 6px;word-break:break-all}` +
+          `pre{background:#0b1220;border:1px solid #1f2937;border-radius:8px;padding:12px;overflow:auto}` +
+          `p,li{color:#9ca3af;font-size:14px}a{color:#60a5fa}` +
+          `</style></head><body><div class="card">` +
+          `<h1>SSH (dropbear via WebSocket)</h1>` +
+          `<p>Shell SSH ke dalam container ini (dropbear loopback, diakses lewat WebSocket /ssh). Status: <b>${escSsh(stateLabel)}</b></p>` +
+          `<p>Di Termux (sekali saja): <code>pkg install -y websocat openssh</code></p>` +
+          `<p>Lalu konek:</p><pre>${escSsh(sshCmd)}</pre>` +
+          `<p>Password SSH: password gateway yang sama (user <code>root</code>). ` +
+          `Tanpa root, attach hanya bisa ke proses se-uid (termasuk Termux sendiri) / aplikasi Gadget / debuggable pada konteks yang tepat — ` +
+          `aplikasi sistem lain butuh frida-server root, lihat docs/GADGET-ROOT.md.</p>` +
+          `<p><a href="${sshPath}/health">/ssh/health</a> · <a href="/">status gateway</a></p>` +
+          `</div></body></html>`;
+        response.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(html);
+        return;
+      }
+      sendJson(response, 404, {
+        error: "Not Found",
+        hint: `WS endpoint SSH: ${cdpWsBase(request)}${sshPath} (ProxyCommand websocat dari Termux)`,
+      });
+      return;
+    }
+
     const method = (request.method || "GET").toUpperCase();
     const found = findRoute(method, pathname);
     if (found) {
@@ -2712,6 +3109,14 @@ function main(): void {
     // Xray VLESS WebSocket: path dipertahankan persis (/xray), sesuai wsSettings.path di config Xray.
     if (pathname === xrayWsPath) {
       xrayProxy.ws(request, socket, head);
+      return;
+    }
+    if (pathname === sshPath || pathname.startsWith(`${sshPath}/`)) {
+      if (!parsedUrl) {
+        socket.destroy();
+        return;
+      }
+      handleSshUpgrade(request, socket, head, parsedUrl);
       return;
     }
     if (
@@ -2766,6 +3171,7 @@ function main(): void {
   });
 
   startXray();
+  startSshDaemon();
 
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
@@ -2775,6 +3181,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, gatewayStatus, proxyStatus, cdpStatus, nvidiaStatus, dbBackupStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, gatewayStatus, proxyStatus, cdpStatus, sshStatus, nvidiaStatus, dbBackupStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };
