@@ -82,6 +82,8 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
+| `VLESS_PROXY_URI` | — | URI VLESS eksternal untuk proxy keluar OpenCode (fallback bila `data/proxy/config.json` belum ada) |
+| `VLESS_PROXY_ENABLED` | `true` bila URI dari env | On/off awal proxy keluar; sesudahnya dikontrol toggle di homepage `/` |
 | `PUBLIC_HOST` | *(dari request)* | Host publik share-link; kosong = diturunkan dari `Host`/`X-Forwarded-Host` (publish Manus), env tetap menang bila diisi |
 | `XRAY_PUBLIC_PORT` / `XRAY_PUBLIC_TLS` | `443` / `true` | Port & TLS pada share-link |
 | `XRAY_PAGE_PASSWORD` | `OPENCODE_PASSWORD` | Password gate khusus halaman URL `/xray` |
@@ -206,6 +208,8 @@ Rute bawaan di `server.ts`:
 |---|---|---|
 | GET/HEAD | `/` | Halaman status self-install (ready/belum, auto-refresh) |
 | GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
+| GET | `/api/proxy/status` | Status proxy keluar OpenCode (tanpa URI/secret) |
+| POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
 | GET | `/readyz` | Cek upstream `/api/info` (dipakai healthcheck platform) |
 | GET | `/healthz` | Liveness gateway |
 | GET | `/api/gateway/info` | Info gateway + status DB + daftar rute |

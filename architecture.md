@@ -23,7 +23,7 @@ Urutan penanganan:
 Rute bawaan: `/` (halaman status self-install, bukan OpenCode),
 `/oc/*` (proxy strip-prefix ke OpenCode), `/readyz` (readiness via cek internal `/api/info` memakai
 kredensial server), `/healthz`, `/api/gateway/info`, `/api/routes`,
-`/api/selfinstall/status`, `/api/db/status`, `POST /api/echo` (contoh pola POST), plus integrasi Xray
+`/api/selfinstall/status`, `/api/proxy/status` + `POST /api/proxy/config` (toggle proxy keluar OpenCode via VLESS eksternal), `/api/db/status`, `POST /api/echo` (contoh pola POST), plus integrasi Xray
 sebagai proses samping.
 
 ### Xray VLESS di `/xray` (untuk NekoBox)

@@ -676,6 +676,201 @@ function xrayShareLink(req?: http.IncomingMessage): Record<string, unknown> {
 }
 
 // ---------------------------------------------------------------------------
+// Proxy keluar OpenCode -> VLESS eksternal (toggle dari homepage "/")
+// URI VLESS disimpan di data/proxy/config.json (0600). Bila enabled,
+// gateway menjalankan xray client lokal (inbound mixed di
+// 127.0.0.1:VLESS_PROXY_PORT, outbound VLESS ke server eksternal) lalu
+// me-restart OpenCode dengan HTTP_PROXY/HTTPS_PROXY menunjuk ke sana,
+// jadi request OpenCode keluar lewat proxy tersebut. URI adalah secret:
+// hanya diterima lewat POST terautentikasi; status hanya menampilkan
+// host:port target.
+// ---------------------------------------------------------------------------
+
+const proxyClientPort = validPort(process.env.VLESS_PROXY_PORT, 10808);
+const proxyDir = path.join(dataHome, "proxy");
+const proxyConfigPath = path.join(proxyDir, "config.json");
+const proxyClientConfigPath = path.join(proxyDir, "xray-client.json");
+fs.mkdirSync(proxyDir, { recursive: true });
+
+interface ProxyState {
+  uri: string;
+  enabled: boolean;
+}
+
+function loadProxyState(): ProxyState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(proxyConfigPath, "utf8")) as Record<string, unknown>;
+    return {
+      uri: typeof raw.uri === "string" ? raw.uri : "",
+      enabled: raw.enabled === true,
+    };
+  } catch {
+    const uri = (process.env.VLESS_PROXY_URI || "").trim();
+    const enabled = uri
+      ? process.env.VLESS_PROXY_ENABLED === undefined
+        ? true
+        : envFlag("VLESS_PROXY_ENABLED")
+      : false;
+    return { uri, enabled };
+  }
+}
+
+let proxyState: ProxyState = loadProxyState();
+let proxySidecar: ChildProcess | undefined;
+let proxySidecarRunning = false;
+
+function saveProxyState(): void {
+  fs.writeFileSync(proxyConfigPath, JSON.stringify(proxyState, null, 2) + "\n", { mode: 0o600 });
+}
+
+function parseVlessUri(uri: string): { uuid: string; host: string; port: number; params: URLSearchParams } | null {
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "vless:" || !UUID_RE.test(u.username) || !u.hostname) return null;
+    const port = u.port ? Number(u.port) : 443;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { uuid: u.username.toLowerCase(), host: u.hostname, port, params: u.searchParams };
+  } catch {
+    return null;
+  }
+}
+
+function proxyTargetLabel(): string | null {
+  const p = parseVlessUri(proxyState.uri);
+  return p ? `${p.host}:${p.port}` : null;
+}
+
+function proxyStatus(): Record<string, unknown> {
+  const configured = !!proxyState.uri;
+  return {
+    enabled: proxyState.enabled && configured,
+    desiredEnabled: proxyState.enabled,
+    configured,
+    target: proxyTargetLabel(),
+    sidecarRunning: proxySidecarRunning,
+    sidecarPort: proxyClientPort,
+    opencodeViaProxy: proxyState.enabled && configured,
+  };
+}
+
+function safeDecode(v: string): string {
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
+}
+
+function buildProxyClientConfig(uri: string): boolean {
+  const p = parseVlessUri(uri);
+  if (!p) return false;
+  const type = (p.params.get("type") || "tcp").toLowerCase();
+  const security = (p.params.get("security") || "none").toLowerCase();
+  const wsHost = p.params.get("host") || p.params.get("sni") || p.host;
+  const streamSettings: Record<string, unknown> = { network: type };
+  if (type === "ws") {
+    streamSettings.wsSettings = {
+      path: safeDecode(p.params.get("path") || "/"),
+      headers: { Host: wsHost },
+    };
+  } else if (type === "xhttp") {
+    const xhttpSettings: Record<string, unknown> = {
+      path: safeDecode(p.params.get("path") || "/"),
+      host: p.params.get("host") || "",
+    };
+    const mode = p.params.get("mode");
+    if (mode) xhttpSettings.mode = mode;
+    streamSettings.xhttpSettings = xhttpSettings;
+  } else if (type === "grpc") {
+    streamSettings.grpcSettings = { serviceName: safeDecode(p.params.get("path") || "").replace(/^\//, "") };
+  }
+  const fp = p.params.get("fp") || "";
+  if (security === "tls") {
+    streamSettings.security = "tls";
+    const tlsSettings: Record<string, unknown> = {
+      serverName: p.params.get("sni") || wsHost,
+      allowInsecure: false,
+    };
+    if (fp && fp !== "none") tlsSettings.fingerprint = fp;
+    streamSettings.tlsSettings = tlsSettings;
+  } else if (security === "reality") {
+    streamSettings.security = "reality";
+    streamSettings.realitySettings = {
+      serverName: p.params.get("sni") || wsHost,
+      fingerprint: fp || "chrome",
+      publicKey: p.params.get("pbk") || "",
+      shortId: p.params.get("sid") || "",
+    };
+  }
+  const user: Record<string, unknown> = {
+    id: p.uuid,
+    encryption: p.params.get("encryption") || "none",
+  };
+  const flow = p.params.get("flow");
+  if (flow) user.flow = flow;
+  const config = {
+    log: { loglevel: "warning" },
+    inbounds: [
+      {
+        tag: "proxy-in",
+        listen: "127.0.0.1",
+        port: proxyClientPort,
+        protocol: "mixed",
+        settings: { udp: false },
+      },
+    ],
+    outbounds: [
+      {
+        tag: "proxy-out",
+        protocol: "vless",
+        settings: { vnext: [{ address: p.host, port: p.port, users: [user] }] },
+        streamSettings,
+      },
+      { tag: "direct", protocol: "freedom" },
+    ],
+  };
+  fs.writeFileSync(proxyClientConfigPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+  return true;
+}
+
+function startProxySidecar(): void {
+  if (!proxyState.enabled || !proxyState.uri || proxySidecarRunning) return;
+  const bin = xrayBinary();
+  if (!fs.existsSync(bin)) {
+    console.error(`PROXY: binary xray tidak ditemukan di ${bin}; proxy keluar nonaktif`);
+    return;
+  }
+  if (!buildProxyClientConfig(proxyState.uri)) {
+    console.error("PROXY: URI VLESS tidak valid; proxy keluar nonaktif");
+    return;
+  }
+  proxySidecar = spawn(bin, ["run", "-config", proxyClientConfigPath], {
+    detached: true,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  proxySidecarRunning = true;
+  console.log(`PROXY: xray client mixed 127.0.0.1:${proxyClientPort} -> ${proxyTargetLabel()} (OpenCode lewat proxy)`);
+  proxySidecar.once("error", (error) => {
+    proxySidecarRunning = false;
+    console.error(`PROXY: sidecar gagal start: ${error.message}`);
+  });
+  proxySidecar.once("exit", (code, signal) => {
+    proxySidecarRunning = false;
+    if (stopping || !proxyState.enabled || !proxyState.uri) return;
+    console.error(`PROXY: sidecar keluar (code=${code}, signal=${signal}); restart dalam 3 detik...`);
+    setTimeout(() => startProxySidecar(), 3000).unref();
+  });
+}
+
+function stopProxySidecar(): void {
+  if (proxySidecar) {
+    killChild(proxySidecar, "SIGTERM");
+    proxySidecar = undefined;
+  }
+  proxySidecarRunning = false;
+}
+
+// ---------------------------------------------------------------------------
 // Desktop XFCE/KasmVNC di /xfce (install runtime, bukan baked — lihat
 // scripts/install-desktop.sh). Xray & OpenCode TIDAK ikut pola ini:
 // keduanya baked ke image saat docker build dan tidak pernah diinstall
@@ -921,6 +1116,34 @@ registerRoute("GET", "/api/selfinstall/status", (_req, res) => {
   sendJson(res, 200, selfInstallStatus());
 });
 
+registerRoute("GET", "/api/proxy/status", (_req, res) => {
+  sendJson(res, 200, proxyStatus());
+});
+
+// Simpan URI VLESS + on/off proxy keluar OpenCode. Wajib Basic Auth
+// (URI adalah secret). Menerapkan = restart sidecar + restart OpenCode.
+registerRoute("POST", "/api/proxy/config", async (req, res) => {
+  if (!requirePassword(req, res)) return;
+  try {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    if (typeof body.uri === "string" && body.uri.trim() !== "") {
+      if (!parseVlessUri(body.uri.trim())) {
+        sendJson(res, 400, { error: "URI VLESS tidak valid (harus vless://uuid@host:port)" });
+        return;
+      }
+      proxyState.uri = body.uri.trim();
+    } else if (body.uri === "") {
+      proxyState.uri = "";
+    }
+    if (typeof body.enabled === "boolean") proxyState.enabled = body.enabled;
+    saveProxyState();
+    await applyProxyState();
+    sendJson(res, 200, proxyStatus());
+  } catch (err) {
+    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
   const st = selfInstallStatus() as {
     ready: boolean;
@@ -945,6 +1168,12 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
           ? "Terinstall & berjalan"
           : "Terinstall, belum berjalan"
         : "Belum terinstall (otomatis saat /xfce pertama diakses)";
+  const px = proxyStatus() as { enabled: boolean; configured: boolean; target: string | null };
+  const proxyText = px.enabled
+    ? `AKTIF via ${px.target || "-"}`
+    : px.configured
+      ? `Nonaktif (tersimpan: ${px.target || "-"})`
+      : "Belum diatur";
   const html =
     `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -959,13 +1188,33 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<table><tr><td>Self-install dasar (apt+npm)</td><td id="base">${baseText}</td></tr>` +
     `<tr><td>Desktop XFCE/KasmVNC</td><td id="desk">${deskText}</td></tr>` +
     `<tr><td>Terakhir dicek</td><td id="at">${st.checkedAt}</td></tr></table>` +
+    `<h3 style="margin:18px 0 6px;font-size:15px">Proxy OpenCode (VLESS)</h3>` +
+    `<table><tr><td>Proxy keluar</td><td id="proxystate">${proxyText}</td></tr></table>` +
+    `<p><label><input type="checkbox" id="proxyEnabled" ${px.enabled ? "checked" : ""}> Lewatkan request OpenCode lewat VLESS proxy</label></p>` +
+    `<p><input id="proxyUri" type="password" autocomplete="off" placeholder="vless://... (kosongkan = tetap pakai yang tersimpan)" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
+    `<p><button id="proxySave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan &amp; Terapkan</button> <span id="proxyMsg"></span></p>` +
+    `<p style="font-size:12px">Menyimpan URI me-restart OpenCode upstream. Perlu login Basic Auth gateway (user opencode).</p>` +
     `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a></p></div>` +
-    `<script>(function(){async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
+    `<script>(function(){var proxyDirty=false;` +
+    `async function refreshProxy(){try{var r=await fetch('/api/proxy/status');var s=await r.json();` +
+    `document.getElementById('proxystate').textContent=s.enabled?('AKTIF via '+(s.target||'-')):(s.configured?('Nonaktif (tersimpan: '+(s.target||'-')+')'):'Belum diatur');` +
+    `if(!proxyDirty)document.getElementById('proxyEnabled').checked=!!s.enabled;}catch(e){}}` +
+    `async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
     `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
     `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
     `document.getElementById('base').textContent=s.selfinstall.skipped?'Dilewati (SELFINSTALL_SKIP=1)':(s.selfinstall.baseReady?'Selesai':'Belum selesai');` +
     `document.getElementById('desk').textContent=!s.desktop.enabled?'Nonaktif (SELFINSTALL_DESKTOP=0)':(s.desktop.installing?'Sedang diinstall...':(s.desktop.installed?(s.desktop.running?'Terinstall & berjalan':'Terinstall, belum berjalan'):'Belum terinstall (otomatis saat /xfce pertama diakses)'));` +
-    `document.getElementById('at').textContent=s.checkedAt;}catch(e){}}f();setInterval(f,5000);})();</script>` +
+    `document.getElementById('at').textContent=s.checkedAt;}catch(e){}}` +
+    `document.getElementById('proxyEnabled').addEventListener('change',function(){proxyDirty=true;});` +
+    `document.getElementById('proxyUri').addEventListener('input',function(){proxyDirty=true;});` +
+    `document.getElementById('proxySave').addEventListener('click',async function(){var msg=document.getElementById('proxyMsg');msg.textContent='Menyimpan…';` +
+    `var body={enabled:document.getElementById('proxyEnabled').checked};var uri=document.getElementById('proxyUri').value.trim();if(uri)body.uri=uri;` +
+    `try{var r=await fetch('/api/proxy/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});` +
+    `if(r.status===401){msg.textContent='401 — login Basic Auth gateway dulu (user opencode).';return;}` +
+    `var s=await r.json().catch(function(){return {};});` +
+    `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
+    `document.getElementById('proxyUri').value='';proxyDirty=false;msg.textContent='Tersimpan & diterapkan.';refreshProxy();}catch(e){msg.textContent='Error: '+e.message;}});` +
+    `f();refreshProxy();setInterval(function(){f();refreshProxy();},5000);})();</script>` +
     `</body></html>`;
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
@@ -1133,8 +1382,98 @@ function shutdown(signal: NodeJS.Signals): void {
   server?.close();
   opencode?.kill(signal);
   killChild(xray, signal);
+  killChild(proxySidecar, signal);
   killChild(xfce, signal);
   setTimeout(() => process.exit(0), 1500).unref();
+}
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function opencodeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    OPENCODE_PASSWORD: password,
+    XDG_DATA_HOME: dataHome,
+    XDG_CONFIG_HOME: configHome,
+  };
+  if (proxyState.enabled && proxyState.uri) {
+    const proxyUrl = `http://127.0.0.1:${proxyClientPort}`;
+    env.HTTP_PROXY = proxyUrl;
+    env.HTTPS_PROXY = proxyUrl;
+    env.http_proxy = proxyUrl;
+    env.https_proxy = proxyUrl;
+    env.NO_PROXY = "127.0.0.1,localhost";
+    env.no_proxy = "127.0.0.1,localhost";
+  }
+  return env;
+}
+
+let opencodeRestarting = false;
+
+function startOpencode(): void {
+  opencode = spawn(opencodeBinary(), ["serve", "--hostname", "127.0.0.1", "--port", String(upstreamPort)], {
+    cwd: workspace,
+    env: opencodeEnv(),
+    stdio: "ignore",
+  });
+  opencode.once("error", (error) => {
+    console.error(`Could not start the pinned OpenCode server: ${error.message}`);
+    process.exit(1);
+  });
+  opencode.once("exit", (code, signal) => {
+    if (opencodeRestarting || stopping) return;
+    console.error(`OpenCode process exited unexpectedly (code=${code}, signal=${signal}).`);
+    server?.close(() => process.exit(code || 1));
+    setTimeout(() => process.exit(1), 2000).unref();
+  });
+}
+
+function restartOpencode(): Promise<void> {
+  return new Promise((resolve) => {
+    if (!opencode || opencode.exitCode !== null) {
+      startOpencode();
+      resolve();
+      return;
+    }
+    opencodeRestarting = true;
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      opencodeRestarting = false;
+      startOpencode();
+      resolve();
+    };
+    opencode.once("exit", finish);
+    try {
+      opencode.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    setTimeout(() => {
+      if (!done) {
+        try {
+          opencode?.kill("SIGKILL");
+        } catch {
+          // biarkan finish dari handler exit
+        }
+        setTimeout(finish, 1000).unref();
+      }
+    }, 5000).unref();
+  });
+}
+
+async function applyProxyState(): Promise<void> {
+  if (proxyState.enabled && proxyState.uri) {
+    stopProxySidecar();
+    startProxySidecar();
+    await delay(800);
+  } else {
+    stopProxySidecar();
+  }
+  await restartOpencode();
+  console.log(`PROXY: diterapkan enabled=${proxyState.enabled && !!proxyState.uri} target=${proxyTargetLabel()}`);
 }
 
 function startXray(): void {
@@ -1169,28 +1508,8 @@ function startXray(): void {
 }
 
 function main(): void {
-  opencode = spawn(opencodeBinary(), ["serve", "--hostname", "127.0.0.1", "--port", String(upstreamPort)], {
-    cwd: workspace,
-    env: {
-      ...process.env,
-      OPENCODE_PASSWORD: password,
-      XDG_DATA_HOME: dataHome,
-      XDG_CONFIG_HOME: configHome,
-    },
-    stdio: "ignore",
-  });
-
-  opencode.once("error", (error) => {
-    console.error(`Could not start the pinned OpenCode server: ${error.message}`);
-    process.exit(1);
-  });
-  opencode.once("exit", (code, signal) => {
-    if (!stopping) {
-      console.error(`OpenCode process exited unexpectedly (code=${code}, signal=${signal}).`);
-      server?.close(() => process.exit(code || 1));
-      setTimeout(() => process.exit(1), 2000).unref();
-    }
-  });
+  startProxySidecar();
+  startOpencode();
 
   const makeProxy = (target: string, label: string) => {
     const p = httpProxy.createProxyServer({
@@ -1367,6 +1686,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };
