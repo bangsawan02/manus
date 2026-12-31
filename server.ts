@@ -2551,21 +2551,26 @@ function main(): void {
       responseOrSocket.destroy();
     }
   });
-  ocProxy.on("proxyReq", (proxyReq) => {
+  ocProxy.on("proxyReq", (proxyReq: http.ClientRequest) => {
     proxyReq.removeHeader("accept-encoding");
   });
-  ocProxy.on("proxyRes", (proxyRes, _req, res) => {
-    const ct = String(proxyRes.headers["content-type"] || "");
-    if (!ct.includes("text/html")) {
-      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
-      proxyRes.pipe(res);
-      return;
-    }
-    const chunks: Buffer[] = [];
-    proxyRes.on("data", (c: Buffer) => chunks.push(c));
-    proxyRes.once("end", () => {
-      let body = Buffer.concat(chunks);
-      const headers: Record<string, string | string[]> = { ...proxyRes.headers };
+  ocProxy.on(
+    "proxyRes",
+    (proxyRes: http.IncomingMessage, _req: http.IncomingMessage, res: http.ServerResponse) => {
+      const headers: Record<string, string | string[]> = {};
+      for (const [k, v] of Object.entries(proxyRes.headers)) {
+        if (v !== undefined) headers[k] = v;
+      }
+      const ct = String(proxyRes.headers["content-type"] || "");
+      if (!ct.includes("text/html")) {
+        res.writeHead(proxyRes.statusCode || 502, headers);
+        proxyRes.pipe(res);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      proxyRes.on("data", (c: Buffer) => chunks.push(c));
+      proxyRes.once("end", () => {
+        let body = Buffer.concat(chunks);
       try {
         const inject = `(function(){var p=location.pathname;if(p==="/oc"||p.indexOf("/oc/")===0){history.replaceState(history.state,"",(p.slice(3)||"/")+location.search+location.hash);}})();`;
         const scriptTag = `<script>${inject}</script>`;
