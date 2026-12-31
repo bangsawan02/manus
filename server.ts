@@ -1349,7 +1349,7 @@ function cdpBinary(): string {
     path.join(process.env.HOME || "/root", ".local", "bin", "moli"),
     "/usr/local/bin/moli",
   ].filter(Boolean);
-  return candidates.find((c) => fs.existsSync(c)) ?? candidates[2];
+  return candidates.find((c) => fs.existsSync(c)) ?? candidates[0];
 }
 
 function cdpInstalled(): boolean {
