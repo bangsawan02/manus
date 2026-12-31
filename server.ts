@@ -24,6 +24,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import { spawn, type ChildProcess } from "node:child_process";
+import type { Duplex } from "node:stream";
 import httpProxy from "http-proxy";
 
 // ---------------------------------------------------------------------------
@@ -2523,7 +2524,7 @@ function main(): void {
 
   async function handleCdpUpgrade(
     req: http.IncomingMessage,
-    socket: net.Socket,
+    socket: Duplex,
     head: Buffer,
     url: URL,
   ): Promise<void> {
@@ -2897,10 +2898,11 @@ function main(): void {
   server.on("upgrade", (request, socket, head) => {
     let pathname = request.url || "/";
     let rawSearch = "";
+    let parsedUrl: URL | null = null;
     try {
-      const url = new URL(request.url || "/", "http://localhost");
-      pathname = url.pathname;
-      rawSearch = url.search;
+      parsedUrl = new URL(request.url || "/", "http://localhost");
+      pathname = parsedUrl.pathname;
+      rawSearch = parsedUrl.search;
     } catch {
       // pakai pathname mentah
     }
@@ -2936,7 +2938,11 @@ function main(): void {
       pathname === `${cdpPath}/devtools/browser` ||
       pathname === `${cdpPath}/browser-run/devtools/browser`
     ) {
-      void handleCdpUpgrade(request, socket, head, url);
+      if (!parsedUrl) {
+        socket.destroy();
+        return;
+      }
+      void handleCdpUpgrade(request, socket, head, parsedUrl);
       return;
     }
     if (pathname === cdpPath || pathname.startsWith(`${cdpPath}/`)) {
