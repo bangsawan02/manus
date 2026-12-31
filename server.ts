@@ -2522,6 +2522,83 @@ function main(): void {
   const xfceProxy = makeProxy(`http://127.0.0.1:${kasmPort}`, "XFCE/KasmVNC");
   const cdpProxy = makeProxy("http://127.0.0.1:9223", "CDP/Moli");
 
+  // Proxy khusus /oc: dokumen HTML-nya disuntik script bootstrap yang
+  // me-replace URL /oc/... menjadi /... SEBELUM bundle SPA jalan. Router
+  // internal OpenCode hanya mengenali rute root (/server/<srv>/session/<id>
+  // dsb) dan membuang "Unrecognised route!" untuk path /oc — base path di
+  // bundle-nya hardcoded "/" saat build, jadi tidak bisa diubah dari luar.
+  // Script suntikan ditambahkan hash-nya ke CSP upstream (script-src).
+  const ocProxy = httpProxy.createProxyServer({
+    target: `http://127.0.0.1:${upstreamPort}`,
+    changeOrigin: true,
+    xfwd: true,
+    ws: true,
+    selfHandleResponse: true,
+    proxyTimeout: 120_000,
+    timeout: 120_000,
+  });
+  ocProxy.on("error", (_error, _request, responseOrSocket) => {
+    const maybeResponse = responseOrSocket as http.ServerResponse;
+    if (responseOrSocket && typeof maybeResponse.writeHead === "function") {
+      if (!maybeResponse.headersSent) {
+        maybeResponse.writeHead(502, {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+        });
+      }
+      maybeResponse.end("OpenCode is starting or unavailable. Try again shortly.\n");
+    } else if (responseOrSocket && !responseOrSocket.destroyed) {
+      responseOrSocket.destroy();
+    }
+  });
+  ocProxy.on("proxyReq", (proxyReq) => {
+    proxyReq.removeHeader("accept-encoding");
+  });
+  ocProxy.on("proxyRes", (proxyRes, _req, res) => {
+    const ct = String(proxyRes.headers["content-type"] || "");
+    if (!ct.includes("text/html")) {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    proxyRes.on("data", (c: Buffer) => chunks.push(c));
+    proxyRes.once("end", () => {
+      let body = Buffer.concat(chunks);
+      const headers: Record<string, string | string[]> = { ...proxyRes.headers };
+      try {
+        const inject = `(function(){var p=location.pathname;if(p==="/oc"||p.indexOf("/oc/")===0){history.replaceState(history.state,"",(p.slice(3)||"/")+location.search+location.hash);}})();`;
+        const scriptTag = `<script>${inject}</script>`;
+        const hash = crypto.createHash("sha256").update(inject).digest("base64");
+        let html = body.toString("utf8");
+        html = html.replace(/<meta[^>]*http-equiv=["']content-security-policy["'][^>]*>/gi, "");
+        html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + scriptTag) : scriptTag + html;
+        body = Buffer.from(html, "utf8");
+        const csp = headers["content-security-policy"];
+        if (typeof csp === "string" && csp) {
+          const dirs = csp.split(";").map((d) => d.trim()).filter(Boolean);
+          const token = `'sha256-${hash}'`;
+          let found = false;
+          for (let i = 0; i < dirs.length; i++) {
+            if (dirs[i].startsWith("script-src")) {
+              found = true;
+              if (!dirs[i].includes(token)) dirs[i] = `${dirs[i]} ${token}`;
+            }
+          }
+          if (!found) dirs.push(`script-src 'self' ${token}`);
+          headers["content-security-policy"] = dirs.join("; ");
+        }
+      } catch (err) {
+        console.error("OC: gagal injeksi bootstrap script:", err instanceof Error ? err.message : String(err));
+      }
+      delete headers["content-length"];
+      delete headers["transfer-encoding"];
+      delete headers["content-encoding"];
+      res.writeHead(proxyRes.statusCode || 200, headers);
+      res.end(body);
+    });
+  });
+
   async function handleCdpUpgrade(
     req: http.IncomingMessage,
     socket: Duplex,
@@ -2734,7 +2811,7 @@ function main(): void {
     // halaman status (rute custom), bukan OpenCode.
     if (pathname === ocPath || pathname.startsWith(`${ocPath}/`)) {
       request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
-      proxy.web(request, response);
+      ocProxy.web(request, response);
       return;
     }
 
@@ -2960,7 +3037,7 @@ function main(): void {
         return;
       }
       request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
-      proxy.ws(request, socket, head);
+      ocProxy.ws(request, socket, head);
       return;
     }
     proxy.ws(request, socket, head);

@@ -240,7 +240,7 @@ Rute bawaan di `server.ts`:
 | GET | `/api/xray/share` | Share-link VLESS NekoBox — **wajib Basic Auth** |
 | POST | `/api/echo` | Contoh POST: memantulkan body JSON (contoh pola) |
 | WS | `/xray` | WebSocket VLESS Xray (path dipertahankan) |
-| * | `/oc/*` | OpenCode upstream (prefix `/oc` di-strip sebelum proxy) |
+| * | `/oc/*` | OpenCode upstream (prefix `/oc` di-strip; dokumen HTML disuntik script strip-prefix agar router SPA mengenali rute) |
 | * | *(sisanya)* | Diteruskan ke OpenCode upstream (termasuk WebSocket) |
 
 ### Menambah rute baru
