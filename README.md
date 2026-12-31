@@ -214,6 +214,9 @@ Rute bawaan di `server.ts`:
 | GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
 | GET | `/api/proxy/status` | Status proxy keluar OpenCode (tanpa URI/secret) |
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
+| GET/POST | `/login` | Login gate (form password → cookie session 7 hari) |
+| GET | `/logout` | Keluar (hapus cookie session) |
+| GET/POST | `/api/settings` | Baca/ubah pengaturan runtime di `data/settings.json` (menang atas env) — **wajib login** |
 | GET | `/cdp/` | Halaman status CDP (engine Moli) + snippet koneksi |
 | GET | `/cdp/health` | Status CDP JSON (ready/provisioning/error, sesi aktif) |
 | GET | `/cdp/api` | Info endpoint CDP JSON |
