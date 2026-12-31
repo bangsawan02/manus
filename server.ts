@@ -309,7 +309,8 @@ const dynamicDefs: DynamicRouteDef[] = [];
 const dynamicFile = path.join(dataHome, "dynamic-routes.json");
 type AnyProxy = ReturnType<typeof httpProxy.createProxyServer>;
 const dynamicProxyCache = new Map<string, AnyProxy>();
-const DYNAMIC_RESERVED = ["/api/routes", "/api/routes/"];
+const DYNAMIC_RESERVED_EXACT = new Set(["/", "/oc", "/cdp", "/xfce", "/xray", "/readyz", "/healthz", "/login", "/logout", "/api/routes"]);
+const DYNAMIC_RESERVED_PREFIXES = ["/oc/", "/cdp/", "/xfce/", "/api/routes/"];
 
 function substituteDeep(value: unknown, params: Params, query: URLSearchParams): unknown {
   if (typeof value === "string") {
@@ -385,8 +386,11 @@ function validateDynamicRoute(input: unknown): DynamicRouteDef {
   if (!pattern.startsWith("/") || pattern.length > 200 || /\s/.test(pattern)) {
     throw new Error("pattern harus diawali '/' dan tanpa spasi (maks 200 karakter)");
   }
-  if (DYNAMIC_RESERVED.some((p) => pattern === p || pattern.startsWith("/api/routes/"))) {
-    throw new Error("pattern /api/routes/* adalah endpoint manajemen dan tidak boleh didaftarkan dinamis");
+  if (
+    DYNAMIC_RESERVED_EXACT.has(pattern) ||
+    DYNAMIC_RESERVED_PREFIXES.some((p) => pattern.startsWith(p))
+  ) {
+    throw new Error("pattern bentrok dengan rute bawaan gateway (/, /oc, /cdp, /xfce, /xray, /api/routes, /readyz, /healthz, /login, /logout) dan tidak boleh didaftarkan dinamis");
   }
   const rawAction = (o.action ?? {}) as Record<string, unknown>;
   const type = String(rawAction.type ?? "");
@@ -546,9 +550,28 @@ function dbStatus(): Record<string, unknown> {
 // ---------------------------------------------------------------------------
 
 const SESSION_COOKIE = "ocgw_session";
+const sessionStatePath = path.join(dataHome, "session-state.json");
+
+let sessionSecret = "";
+let sessionEpoch = 1;
+try {
+  const raw = JSON.parse(fs.readFileSync(sessionStatePath, "utf8")) as Record<string, unknown>;
+  if (typeof raw.secret === "string" && raw.secret.length >= 32) sessionSecret = raw.secret;
+  if (Number.isInteger(raw.epoch) && Number(raw.epoch) >= 1) sessionEpoch = Number(raw.epoch);
+} catch {
+  // file belum ada: buat secret baru di bawah
+}
+if (!sessionSecret) sessionSecret = crypto.randomBytes(32).toString("hex");
+
+function saveSessionState(): void {
+  fs.writeFileSync(sessionStatePath, JSON.stringify({ secret: sessionSecret, epoch: sessionEpoch }) + "\n", {
+    mode: 0o600,
+  });
+}
+saveSessionState();
 
 function sessionToken(): string {
-  return crypto.createHmac("sha256", password).update("opencweb-gateway-session:v1").digest("hex");
+  return crypto.createHmac("sha256", sessionSecret).update(`opencweb-gateway-session:v${sessionEpoch}`).digest("hex");
 }
 
 function hasGatewaySession(req: http.IncomingMessage): boolean {
@@ -778,6 +801,8 @@ let proxyState: ProxyState = loadProxyState();
 let proxyClientPort = proxyState.port;
 let proxySidecar: ChildProcess | undefined;
 let proxySidecarRunning = false;
+let proxySidecarError: string | null = null;
+let proxyRestartDelayMs = 2000;
 
 function saveProxyState(): void {
   fs.writeFileSync(proxyConfigPath, JSON.stringify(proxyState, null, 2) + "\n", { mode: 0o600 });
@@ -808,6 +833,7 @@ function proxyStatus(): Record<string, unknown> {
     configured,
     target: proxyTargetLabel(),
     sidecarRunning: proxySidecarRunning,
+    sidecarError: proxySidecarError,
     sidecarPort: proxyClientPort,
     opencodeViaProxy: proxyState.enabled && configured,
   };
@@ -897,10 +923,12 @@ function startProxySidecar(): void {
   if (!proxyState.enabled || !proxyState.uri || proxySidecarRunning) return;
   const bin = xrayBinary();
   if (!fs.existsSync(bin)) {
-    console.error(`PROXY: binary xray tidak ditemukan di ${bin}; proxy keluar nonaktif`);
+    proxySidecarError = `binary xray tidak ditemukan di ${bin}`;
+    console.error(`PROXY: ${proxySidecarError}; proxy keluar nonaktif`);
     return;
   }
   if (!buildProxyClientConfig(proxyState.uri)) {
+    proxySidecarError = "URI VLESS tidak valid";
     console.error("PROXY: URI VLESS tidak valid; proxy keluar nonaktif");
     return;
   }
@@ -908,17 +936,28 @@ function startProxySidecar(): void {
     detached: true,
     stdio: ["ignore", "inherit", "inherit"],
   });
+  const self = proxySidecar;
   proxySidecarRunning = true;
+  proxySidecarError = null;
   console.log(`PROXY: xray client mixed 127.0.0.1:${proxyClientPort} -> ${proxyTargetLabel()} (OpenCode lewat proxy)`);
-  proxySidecar.once("error", (error) => {
+  setTimeout(() => {
+    if (proxySidecar === self && proxySidecarRunning) proxyRestartDelayMs = 2000;
+  }, 60000).unref();
+  self.once("error", (error) => {
+    if (proxySidecar !== self) return;
     proxySidecarRunning = false;
+    proxySidecarError = error.message;
     console.error(`PROXY: sidecar gagal start: ${error.message}`);
   });
-  proxySidecar.once("exit", (code, signal) => {
+  self.once("exit", (code, signal) => {
+    if (proxySidecar !== self) return; // sudah digantikan sidecar baru (apply berurutan)
     proxySidecarRunning = false;
     if (stopping || !proxyState.enabled || !proxyState.uri) return;
-    console.error(`PROXY: sidecar keluar (code=${code}, signal=${signal}); restart dalam 3 detik...`);
-    setTimeout(() => startProxySidecar(), 3000).unref();
+    proxySidecarError = `sidecar keluar (code=${code}, signal=${signal})`;
+    const waitMs = proxyRestartDelayMs;
+    proxyRestartDelayMs = Math.min(proxyRestartDelayMs * 2, 30000);
+    console.error(`PROXY: sidecar keluar (code=${code}, signal=${signal}); restart dalam ${waitMs} ms (backoff, maks 30000 ms)...`);
+    setTimeout(() => startProxySidecar(), waitMs).unref();
   });
 }
 
@@ -928,6 +967,7 @@ function stopProxySidecar(): void {
     proxySidecar = undefined;
   }
   proxySidecarRunning = false;
+  proxySidecarError = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -950,7 +990,8 @@ let cdpMaxKeepAliveMs = gatewaySettings.cdpMaxKeepAliveMs;
 
 let cdpInstalling = false;
 let cdpInstallError: string | null = null;
-const cdpSessions = new Map<string, { child: ChildProcess; createdAt: string; keepAliveMs: number }>();
+const cdpSessions = new Map<string, { child: ChildProcess | undefined; createdAt: string; keepAliveMs: number }>();
+const cdpReservedPorts = new Set<number>();
 
 function cdpBinary(): string {
   const candidates = [
@@ -1024,15 +1065,28 @@ function triggerCdpInstall(): void {
 }
 
 function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
+  const attempt = (): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.once("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        const port = typeof addr === "object" && addr ? addr.port : 0;
+        srv.close(() => {
+          if (port > 0 && !cdpReservedPorts.has(port)) {
+            cdpReservedPorts.add(port);
+            resolve(port);
+          } else {
+            attempt().then(resolve, reject);
+          }
+        });
+      });
     });
-  });
+  return attempt();
+}
+
+function releaseCdpPort(port: number): void {
+  if (port > 0) cdpReservedPorts.delete(port);
 }
 
 function waitMoliWs(port: number, child: ChildProcess): Promise<string> {
@@ -1151,15 +1205,15 @@ function xfceStatus(): Record<string, unknown> {
  * di /tmp/.opencweb-selfinstalled-<sig> (env kosong = default shell `:—`).
  */
 function selfInstallStatus(): Record<string, unknown> {
-  const apt = gatewaySettings.selfinstallApt;
-  const npm = gatewaySettings.selfinstallNpm;
-  const desktopRaw = gatewaySettings.desktopMode;
+  const apt = process.env.SELFINSTALL_APT || "sudo procps git";
+  const npm = process.env.SELFINSTALL_NPM || "";
+  const desktopRaw = process.env.SELFINSTALL_DESKTOP || "auto";
   const sig = crypto
     .createHash("sha256")
     .update(`${apt}|${npm}|${npmPrefixDir}|${desktopRaw}`)
     .digest("hex")
     .slice(0, 16);
-  const skipped = gatewaySettings.selfinstallSkip;
+  const skipped = process.env.SELFINSTALL_SKIP === "1";
   const baseMarker = `/tmp/.opencweb-selfinstalled-${sig}`;
   const baseReady = skipped ? false : fs.existsSync(baseMarker);
   const desk = xfceStatus();
@@ -1572,6 +1626,9 @@ registerRoute("POST", "/login", async (req, res) => {
 });
 
 registerRoute("GET", "/logout", (req, res) => {
+  // Logout = cabut SEMUA sesi gateway (epoch naik): cookie lama langsung mati.
+  sessionEpoch += 1;
+  saveSessionState();
   const secure = cookieSecure(req) ? "; Secure" : "";
   res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax${secure}`);
   res.writeHead(302, { location: "/login" });
@@ -1666,12 +1723,24 @@ registerRoute("GET", "/xray", (req, res) => {
 });
 
 registerRoute("GET", "/api/xray/status", (_req, res) => {
-  sendJson(res, 200, xrayStatus());
+  const st = xrayStatus();
+  if (!hasGatewaySession(_req) && !passwordMatches(_req)) {
+    const { configPath: _cp, binary: _b, ...pub } = st;
+    sendJson(res, 200, pub);
+    return;
+  }
+  sendJson(res, 200, st);
 });
 
 // Status desktop (tanpa secret): dipakai halaman "sedang diinstall" di /xfce untuk polling.
 registerRoute("GET", "/api/xfce/status", (_req, res) => {
-  sendJson(res, 200, xfceStatus());
+  const st = xfceStatus();
+  if (!hasGatewaySession(_req) && !passwordMatches(_req)) {
+    const { playwrightBrowsersPath: _p, ...pub } = st;
+    sendJson(res, 200, pub);
+    return;
+  }
+  sendJson(res, 200, st);
 });
 
 // Share-link VLESS untuk NekoBox. Mengandung UUID (secret) -> wajib Basic Auth.
@@ -1747,7 +1816,7 @@ function opencodeEnv(): NodeJS.ProcessEnv {
     XDG_DATA_HOME: dataHome,
     XDG_CONFIG_HOME: configHome,
   };
-  if (proxyState.enabled && proxyState.uri) {
+  if (proxyState.enabled && proxyState.uri && proxySidecarRunning) {
     const proxyUrl = `http://127.0.0.1:${proxyClientPort}`;
     env.HTTP_PROXY = proxyUrl;
     env.HTTPS_PROXY = proxyUrl;
@@ -1779,7 +1848,17 @@ function startOpencode(): void {
   });
 }
 
+let opencodeRestartPromise: Promise<void> | null = null;
+
 function restartOpencode(): Promise<void> {
+  if (opencodeRestartPromise) return opencodeRestartPromise;
+  opencodeRestartPromise = restartOpencodeOnce().finally(() => {
+    opencodeRestartPromise = null;
+  });
+  return opencodeRestartPromise;
+}
+
+function restartOpencodeOnce(): Promise<void> {
   return new Promise((resolve) => {
     if (!opencode || opencode.exitCode !== null) {
       startOpencode();
@@ -1803,28 +1882,52 @@ function restartOpencode(): Promise<void> {
       return;
     }
     setTimeout(() => {
-      if (!done) {
-        try {
-          opencode?.kill("SIGKILL");
-        } catch {
-          // biarkan finish dari handler exit
-        }
-        setTimeout(finish, 1000).unref();
+      if (done) return;
+      try {
+        opencode?.kill("SIGKILL");
+      } catch {
+        // biarkan finish dari handler exit / recheck
       }
+      let tries = 0;
+      const recheck = setInterval(() => {
+        tries++;
+        if (done) {
+          clearInterval(recheck);
+          return;
+        }
+        if (!opencode || opencode.exitCode !== null || tries >= 20) {
+          clearInterval(recheck);
+          finish();
+        }
+      }, 500);
+      recheck.unref?.();
     }, 5000).unref();
   });
 }
 
+let applyProxyRunning: Promise<void> | null = null;
+
 async function applyProxyState(): Promise<void> {
-  if (proxyState.enabled && proxyState.uri) {
-    stopProxySidecar();
-    startProxySidecar();
-    await delay(800);
-  } else {
-    stopProxySidecar();
+  if (applyProxyRunning) return applyProxyRunning;
+  applyProxyRunning = (async (): Promise<void> => {
+    if (proxyState.enabled && proxyState.uri) {
+      stopProxySidecar();
+      startProxySidecar();
+      await delay(800);
+      if (!proxySidecarRunning) {
+        console.error(`PROXY: sidecar tidak kunjung jalan (${proxySidecarError || "unknown"}); OpenCode di-restart TANPA proxy`);
+      }
+    } else {
+      stopProxySidecar();
+    }
+    await restartOpencode();
+    console.log(`PROXY: diterapkan enabled=${proxyState.enabled && !!proxyState.uri} target=${proxyTargetLabel()}`);
+  })();
+  try {
+    await applyProxyRunning;
+  } finally {
+    applyProxyRunning = null;
   }
-  await restartOpencode();
-  console.log(`PROXY: diterapkan enabled=${proxyState.enabled && !!proxyState.uri} target=${proxyTargetLabel()}`);
 }
 
 function startXray(): void {
@@ -1925,12 +2028,19 @@ function main(): void {
       reject(429, { error: "Session limit reached", maxSessions: cdpMaxSessions, activeSessions: cdpSessions.size });
       return;
     }
+    const keepAlive = parseKeepAlive(url.searchParams.get("keep_alive"));
+    const sessionId = crypto.randomUUID();
+    // Reservasi slot sesi SEKARANG (sebelum spawn/wait) agar burst koneksi
+    // paralel tidak bisa menembus batas maxSessions.
+    cdpSessions.set(sessionId, { child: undefined, createdAt: new Date().toISOString(), keepAliveMs: keepAlive });
+
     if (!cdpInstalled()) {
       triggerCdpInstall();
       const deadline = Date.now() + 15000;
       while (Date.now() < deadline && !cdpInstalled()) await delay(500);
     }
     if (!cdpInstalled()) {
+      cdpSessions.delete(sessionId);
       reject(503, {
         error: "Moli (CDP engine) belum siap",
         moliReady: cdpState(),
@@ -1939,19 +2049,19 @@ function main(): void {
       return;
     }
 
-    const keepAlive = parseKeepAlive(url.searchParams.get("keep_alive"));
-    const sessionId = crypto.randomUUID();
     let child: ChildProcess | undefined;
     let closed = false;
     let proxied = false;
     let timer: NodeJS.Timeout | undefined;
     let exitInfo = "";
     let stderrTail = "";
+    let reservedPort = 0;
     const cleanup = (): void => {
       if (closed) return;
       closed = true;
       if (timer) clearTimeout(timer);
       cdpSessions.delete(sessionId);
+      releaseCdpPort(reservedPort);
       if (child) {
         try {
           child.kill("SIGTERM");
@@ -1991,6 +2101,7 @@ function main(): void {
     try {
       const bin = cdpBinary();
       const port = await getFreePort();
+      reservedPort = port;
       child = spawn(bin, ["serve", "--layout", "--host", "127.0.0.1", "--port", String(port)], {
         env: { ...process.env },
         stdio: ["ignore", "ignore", "pipe"],
@@ -2016,7 +2127,8 @@ function main(): void {
         return;
       }
       const target = new URL(wsUrl);
-      cdpSessions.set(sessionId, { child: cp, createdAt: new Date().toISOString(), keepAliveMs: keepAlive });
+      const entry = cdpSessions.get(sessionId);
+      if (entry) entry.child = cp;
       touch();
       socket.on("data", touch);
       req.url = target.pathname + target.search;
