@@ -2244,6 +2244,15 @@ function main(): void {
   };
 
   const proxy = makeProxy(`http://127.0.0.1:${upstreamPort}`, "OpenCode");
+  // Upstream OpenCode dijaga Basic Auth dengan password yang sama. Browser
+  // tidak selalu mengirim header itu (mis. handshake WebSocket terminal saat
+  // login lewat cookie /login), jadi gateway yang menyuntikkannya.
+  const upstreamAuth = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+  const injectUpstreamAuth = (proxyReq: http.ClientRequest): void => {
+    if (password) proxyReq.setHeader("authorization", upstreamAuth);
+  };
+  proxy.on("proxyReq", injectUpstreamAuth);
+  proxy.on("proxyReqWs", injectUpstreamAuth);
   const xrayProxy = makeProxy(`http://127.0.0.1:${xrayPort}`, "Xray");
   const cdpProxy = makeProxy("http://127.0.0.1:9223", "CDP/Moli");
 
@@ -2278,13 +2287,26 @@ function main(): void {
   });
   ocProxy.on("proxyReq", (proxyReq: http.ClientRequest) => {
     proxyReq.removeHeader("accept-encoding");
+    injectUpstreamAuth(proxyReq);
   });
+  ocProxy.on("proxyReqWs", injectUpstreamAuth);
   ocProxy.on(
     "proxyRes",
     (proxyRes: http.IncomingMessage, _req: http.IncomingMessage, res: http.ServerResponse) => {
       const headers: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(proxyRes.headers)) {
         if (v !== undefined) headers[k] = v;
+      }
+      // Cookie session hasil login Basic tidak boleh hilang saat header
+      // upstream ditulis ulang di sini.
+      const bootstrapCookie = res.getHeader("set-cookie");
+      if (bootstrapCookie !== undefined) {
+        const extra = Array.isArray(bootstrapCookie) ? bootstrapCookie.map(String) : [String(bootstrapCookie)];
+        const existing = headers["set-cookie"];
+        headers["set-cookie"] = [
+          ...(existing === undefined ? [] : Array.isArray(existing) ? existing : [existing]),
+          ...extra,
+        ];
       }
       const ct = String(proxyRes.headers["content-type"] || "");
       if (!ct.includes("text/html")) {
@@ -2533,6 +2555,13 @@ function main(): void {
       return;
     }
 
+    // Basic Auth yang berhasil juga menanam cookie session, supaya
+    // handshake WebSocket berikutnya (yang tidak membawa header Basic)
+    // tetap lolos gate.
+    if (!hasGatewaySession(request) && passwordMatches(request)) {
+      response.setHeader("set-cookie", sessionCookieHeader(request, 604800));
+    }
+
     // --- OpenCode Web di /oc (strip prefix) ---
     // UI-nya memakai aset/API absolut dari origin root (/assets/*, /api/*),
     // jadi hanya dokumen awal yang di-strip di sini; sisanya jatuh ke
@@ -2712,6 +2741,17 @@ function main(): void {
       }
       request.url = (pathname.slice(ocPath.length) || "/") + rawSearch;
       ocProxy.ws(request, socket, head);
+      return;
+    }
+    if (!hasGatewaySession(request) && !passwordMatches(request)) {
+      try {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm="opencweb-gateway"\r\n\r\n',
+        );
+      } catch {
+        // socket sudah mati
+      }
+      socket.destroy();
       return;
     }
     proxy.ws(request, socket, head);
