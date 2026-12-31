@@ -46,19 +46,7 @@ RUN npm prune --omit=dev \
 FROM nodebase
 
 ENV NODE_ENV=production \
-    PORT=3000 \
-    OPENCODE_PORT=4096 \
-    OPENCODE_WORKSPACE=/workspace \
-    OPENCODE_DATA_HOME=/workspace/data \
-    XRAY_ENABLED=true \
-    XRAY_PORT=10000 \
-    XRAY_WS_PATH=/xray \
-    XRAY_TRANSPORT=ws \
-    XRAY_BLOCK_PRIVATE=true \
-    XRAY_BIN=/usr/local/bin/xray \
-    SELFINSTALL_APT="sudo procps git" \
-    SELFINSTALL_NPM="" \
-    SELFINSTALL_DESKTOP=auto
+    PORT=3000
 
 WORKDIR /app
 COPY package.json package-lock.json ./

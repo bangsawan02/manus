@@ -23,7 +23,7 @@ Urutan penanganan:
 Rute bawaan: `/` (halaman status self-install, bukan OpenCode),
 `/oc/*` (proxy strip-prefix ke OpenCode), `/cdp/*` (halaman status + WS CDP via engine Moli self-install), `/readyz` (readiness via cek internal `/api/info` memakai
 kredensial server), `/healthz`, `/api/gateway/info`, `/api/routes`,
-`/api/selfinstall/status`, `/api/proxy/status` + `POST /api/proxy/config` (toggle proxy keluar OpenCode via VLESS eksternal), `/api/db/status`, `POST /api/echo` (contoh pola POST), plus login gate cookie (POST `/login`) untuk homepage/settings, dan integrasi Xray
+`/api/selfinstall/status`, `/api/proxy/status` + `POST /api/proxy/config` (toggle proxy keluar OpenCode via VLESS eksternal), `/api/db/status`, `POST /api/echo` (contoh pola POST), plus login gate cookie (POST `/login`) untuk homepage, dan integrasi Xray
 sebagai proses samping.
 
 ### Xray VLESS di `/xray` (untuk NekoBox)

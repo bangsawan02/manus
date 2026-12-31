@@ -31,7 +31,7 @@ import httpProxy from "http-proxy";
 const isProduction = process.env.NODE_ENV === "production";
 const password =
   process.env.OPENCODE_PASSWORD || (isProduction ? "" : "opencode-preview-only");
-const xrayPagePassword = process.env.XRAY_PAGE_PASSWORD || password;
+const xrayPagePassword = password;
 if (!password) {
   console.error(
     "OPENCODE_PASSWORD is required in production; refusing to start without authentication.",
@@ -43,15 +43,14 @@ if (!password) {
 const projectRoot = path.basename(__dirname) === "dist" ? path.dirname(__dirname) : __dirname;
 
 const publicPort = validPort(process.env.PORT, 3000);
-const upstreamPort = validPort(process.env.OPENCODE_PORT, 4096);
-const workspace =
-  process.env.OPENCODE_WORKSPACE || (isProduction ? "/workspace" : "/tmp/opencode-workspace");
+const upstreamPort = 4096;
+const workspace = isProduction ? "/workspace" : "/tmp/opencode-workspace";
 
 // DB + konfigurasi OpenCode tinggal di workspace project, bukan di $HOME:
 //   data/opencode/opencode.db   <- OPENCODE_DATA_HOME/opencode/opencode.db
 //   data/config/opencode/       <- OPENCODE_CONFIG_HOME/opencode/
-const dataHome = process.env.OPENCODE_DATA_HOME || path.join(projectRoot, "data");
-const configHome = process.env.OPENCODE_CONFIG_HOME || path.join(dataHome, "config");
+const dataHome = isProduction ? "/workspace/data" : path.join(projectRoot, "data");
+const configHome = path.join(dataHome, "config");
 const dbPath = path.join(dataHome, "opencode", "opencode.db");
 
 fs.mkdirSync(workspace, { recursive: true });
@@ -88,67 +87,36 @@ interface GatewaySettings {
   selfinstallSkip: boolean;
 }
 
-const settingsPath = path.join(dataHome, "settings.json");
+// (Tidak ada file settings.json: nilai runtime hardcoded, lihat loadGatewaySettings.)
 
-function validModeValue(v: unknown): string | undefined {
-  if (typeof v !== "string") return undefined;
-  const m = v.toLowerCase();
-  return m === "auto" || m === "1" || m === "0" ? m : undefined;
-}
-
+// Nilai runtime SENGAJA hardcoded (bukan dari file/env): di publish dengan
+// cold restart, filesystem ephemeral membuat settings.json yang diubah dari
+// homepage tidak selamat, dan env platform berbayar per variabel. Satu-
+// satunya env yang tersisa: OPENCODE_PASSWORD (login gate + semua auth,
+// sudah di-set platform) dan PORT (dari platform). Ubah perilaku cukup
+// edit konstanta ini lalu rebuild/publish ulang.
 function loadGatewaySettings(): GatewaySettings {
-  let saved: Record<string, unknown> = {};
-  try {
-    saved = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
-  } catch {
-    saved = {};
-  }
-  const numOr = (v: unknown, fallback: number): number => {
-    const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
-  };
-  const boolOr = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
-  const envDesktop = (process.env.SELFINSTALL_DESKTOP || "auto").toLowerCase();
-  const envCdp = (process.env.SELFINSTALL_CDP || "auto").toLowerCase();
   return {
-    desktopMode: validModeValue(saved.desktopMode) || validModeValue(envDesktop) || "auto",
-    cdpMode: validModeValue(saved.cdpMode) || validModeValue(envCdp) || "auto",
-    cdpMaxSessions: numOr(saved.cdpMaxSessions, numOr(process.env.CDP_MAX_SESSIONS, 4)),
-    cdpKeepAliveDefaultMs: numOr(saved.cdpKeepAliveDefaultMs, numOr(process.env.CDP_KEEP_ALIVE_MS, 0)),
-    cdpMaxKeepAliveMs: numOr(saved.cdpMaxKeepAliveMs, numOr(process.env.CDP_MAX_KEEP_ALIVE_MS, 3600000)),
-    xrayEnabled: boolOr(saved.xrayEnabled, envFlag("XRAY_ENABLED")),
-    xrayTransport:
-      saved.xrayTransport === "xhttp" || saved.xrayTransport === "ws"
-        ? saved.xrayTransport
-        : (process.env.XRAY_TRANSPORT || "ws").toLowerCase() === "xhttp"
-          ? "xhttp"
-          : "ws",
-    xrayBlockPrivate: boolOr(
-      saved.xrayBlockPrivate,
-      (process.env.XRAY_BLOCK_PRIVATE || "true").toLowerCase() !== "false",
-    ),
-    selfinstallApt:
-      typeof saved.selfinstallApt === "string" ? saved.selfinstallApt : process.env.SELFINSTALL_APT || "sudo procps git",
-    selfinstallNpm:
-      typeof saved.selfinstallNpm === "string" ? saved.selfinstallNpm : process.env.SELFINSTALL_NPM || "",
-    selfinstallSkip: boolOr(saved.selfinstallSkip, process.env.SELFINSTALL_SKIP === "1"),
+    desktopMode: "auto",
+    cdpMode: "auto",
+    cdpMaxSessions: 4,
+    cdpKeepAliveDefaultMs: 0,
+    cdpMaxKeepAliveMs: 3600000,
+    xrayEnabled: true,
+    xrayTransport: "ws",
+    xrayBlockPrivate: true,
+    selfinstallApt: "sudo procps git",
+    selfinstallNpm: "",
+    selfinstallSkip: false,
   };
 }
 
 let gatewaySettings: GatewaySettings = loadGatewaySettings();
 
-function saveGatewaySettings(): void {
-  fs.writeFileSync(settingsPath, JSON.stringify(gatewaySettings, null, 2) + "\n", { mode: 0o600 });
-}
-
-function effectiveSettings(): GatewaySettings {
-  return { ...gatewaySettings };
-}
-
 // --- Xray VLESS WebSocket (untuk NekoBox dll) ---
 let xrayEnabled = gatewaySettings.xrayEnabled;
-const xrayPort = validPort(process.env.XRAY_PORT, 10000);
-const xrayWsPath = process.env.XRAY_WS_PATH || "/xray";
+const xrayPort = 10000;
+const xrayWsPath = "/xray";
 // Transport: "ws" (default, kompatibel luas) atau "xhttp" (transport baru Xray).
 let xrayTransport = gatewaySettings.xrayTransport;
 // Blokir tujuan IP privat dari outbound Xray (anti-SSRF lewat proxy sendiri).
@@ -167,21 +135,20 @@ fs.mkdirSync(xrayDir, { recursive: true });
 //   SELFINSTALL_DESKTOP=0     -> desktop nonaktif total
 let desktopMode = gatewaySettings.desktopMode;
 let xfceEnabled = desktopMode !== "0";
-const kasmPort = validPort(process.env.KASMVNC_PORT, 6901);
+const kasmPort = 6901;
 const xfcePath = "/xfce";
 const ocPath = "/oc";
 const kasmUser = "kasm";
 const kasmHome = "/home/kasm";
-const npmPrefixDir = process.env.SELFINSTALL_NPM_PREFIX || "/workspace/selfinstall";
-const playwrightBrowsersPath =
-  process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(npmPrefixDir, "ms-playwright");
+const npmPrefixDir = "/workspace/selfinstall";
+const playwrightBrowsersPath = path.join(npmPrefixDir, "ms-playwright");
 
 // Untuk share-link NekoBox: host publik tempat gateway ini bisa dijangkau.
 // Boleh dikosongkan — saat request masuk (mis. setelah publish di Manus yang
 // domainnya baru diketahui sesudahnya), host diturunkan dari header request.
-const envPublicHost = (process.env.XRAY_PUBLIC_HOST || process.env.PUBLIC_HOST || "").trim();
-const xrayPublicPort = validPort(process.env.XRAY_PUBLIC_PORT, 443);
-const publicTls = (process.env.XRAY_PUBLIC_TLS || "true").toLowerCase() !== "false";
+const envPublicHost = "";
+const xrayPublicPort = 443;
+const publicTls = true;
 
 function firstHeader(value: string | string[] | undefined): string {
   const v = Array.isArray(value) ? value[0] : value;
@@ -211,7 +178,7 @@ function publicHostForRequest(req?: http.IncomingMessage): { host: string; port:
       host = host.slice(0, idx);
     }
   }
-  const envPortSet = process.env.XRAY_PUBLIC_PORT !== undefined && process.env.XRAY_PUBLIC_PORT !== "";
+  const envPortSet = false;
   const port = envPortSet ? xrayPublicPort : (portFromHost ?? xrayPublicPort);
   let tls = publicTls;
   if (req) {
@@ -634,8 +601,6 @@ function requirePassword(
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function xrayUuid(): string {
-  const fromEnv = (process.env.XRAY_UUID || "").trim();
-  if (UUID_RE.test(fromEnv)) return fromEnv.toLowerCase();
   try {
     const saved = fs.readFileSync(xrayUuidFile, "utf8").trim().toLowerCase();
     if (UUID_RE.test(saved)) return saved;
@@ -649,7 +614,6 @@ function xrayUuid(): string {
 
 function xrayBinary(): string {
   const candidates = [
-    process.env.XRAY_BIN || "",
     path.join(projectRoot, "bin", "xray"),
     "/usr/local/bin/xray",
     path.join(__dirname, "node_modules", ".bin", "xray"),
@@ -726,7 +690,7 @@ function xrayStatus(): Record<string, unknown> {
     wsPath: xrayWsPath,
     binary: xrayBinary(),
     binaryExists: fs.existsSync(xrayBinary()),
-    uuidConfigured: fs.existsSync(xrayUuidFile) || UUID_RE.test(process.env.XRAY_UUID || ""),
+    uuidConfigured: fs.existsSync(xrayUuidFile),
     configPath: xrayConfigPath,
   };
 }
@@ -795,23 +759,16 @@ interface ProxyState {
 }
 
 function loadProxyState(): ProxyState {
-  const envPort = validPort(process.env.VLESS_PROXY_PORT, 10808);
   try {
     const raw = JSON.parse(fs.readFileSync(proxyConfigPath, "utf8")) as Record<string, unknown>;
     const rawPort = typeof raw.port === "number" ? raw.port : NaN;
     return {
       uri: typeof raw.uri === "string" ? raw.uri : "",
       enabled: raw.enabled === true,
-      port: Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : envPort,
+      port: Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 10808,
     };
   } catch {
-    const uri = (process.env.VLESS_PROXY_URI || "").trim();
-    const enabled = uri
-      ? process.env.VLESS_PROXY_ENABLED === undefined
-        ? true
-        : envFlag("VLESS_PROXY_ENABLED")
-      : false;
-    return { uri, enabled, port: envPort };
+    return { uri: "", enabled: false, port: 10808 };
   }
 }
 
@@ -984,7 +941,7 @@ function stopProxySidecar(): void {
 const cdpPath = "/cdp";
 let cdpMode = gatewaySettings.cdpMode;
 let cdpEnabled = cdpMode !== "0";
-const cdpHome = process.env.BROWSER_CDP_HOME || path.join(dataHome, "cdp");
+const cdpHome = path.join(dataHome, "cdp");
 let cdpMaxSessions = gatewaySettings.cdpMaxSessions;
 let cdpKeepAliveDefaultMs = gatewaySettings.cdpKeepAliveDefaultMs;
 let cdpMaxKeepAliveMs = gatewaySettings.cdpMaxKeepAliveMs;
@@ -995,8 +952,6 @@ const cdpSessions = new Map<string, { child: ChildProcess; createdAt: string; ke
 
 function cdpBinary(): string {
   const candidates = [
-    process.env.CDP_MOLI_PATH || "",
-    process.env.MOLI_PATH || "",
     path.join(cdpHome, "bin", "moli"),
     path.join(projectRoot, "node_modules", ".bin", "moli"),
     path.join(process.env.HOME || "/root", ".local", "bin", "moli"),
@@ -1415,15 +1370,6 @@ registerRoute("POST", "/api/proxy/config", async (req, res) => {
       proxyState.uri = "";
     }
     if (typeof body.enabled === "boolean") proxyState.enabled = body.enabled;
-    if (body.port !== undefined) {
-      const pnum = Number(body.port);
-      if (!Number.isInteger(pnum) || pnum < 1 || pnum > 65535) {
-        sendJson(res, 400, { error: "port harus bilangan 1..65535" });
-        return;
-      }
-      proxyState.port = pnum;
-      proxyClientPort = pnum;
-    }
     saveProxyState();
     await applyProxyState();
     sendJson(res, 200, proxyStatus());
@@ -1456,13 +1402,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
           ? "Terinstall & berjalan"
           : "Terinstall, belum berjalan"
         : "Belum terinstall (otomatis saat /xfce pertama diakses)";
-  const cfg = gatewaySettings;
-  const escAttr = (s: string): string =>
-    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const modeOptions = (v: string): string =>
-    ["auto", "1", "0"]
-      .map((m) => `<option value="${m}"${m === v ? " selected" : ""}>${m === "auto" ? "auto (malas)" : m === "1" ? "1 (install saat boot)" : "0 (nonaktif)"}</option>`)
-      .join("");
+  // (Form pengaturan dihapus: nilai runtime hardcoded, lihat loadGatewaySettings.)
   const cst = cdpStatus() as { enabled: boolean; state: string };
   const cdpText = !cst.enabled
     ? "Nonaktif (SELFINSTALL_CDP=0)"
@@ -1500,41 +1440,11 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<p><input id="proxyUri" type="password" autocomplete="off" placeholder="vless://... (kosongkan = tetap pakai yang tersimpan)" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
     `<p><button id="proxySave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan &amp; Terapkan</button> <span id="proxyMsg"></span></p>` +
     `<p style="font-size:12px">Menyimpan URI me-restart OpenCode upstream. Perlu login Basic Auth gateway (user opencode).</p>` +
-    `<h3 style="margin:18px 0 6px;font-size:15px">Pengaturan (setelah publish)</h3>` +
-    `<p style="font-size:12px">Tersimpan di data/settings.json dan menang atas env. Mode desktop/CDP/xray langsung berlaku; daftar paket self-install berlaku boot berikutnya.</p>` +
-    `<table>` +
-    `<tr><td>Mode desktop</td><td><select id="setDesktopMode">${modeOptions(cfg.desktopMode)}</select></td></tr>` +
-    `<tr><td>Mode CDP</td><td><select id="setCdpMode">${modeOptions(cfg.cdpMode)}</select></td></tr>` +
-    `<tr><td>CDP max sesi</td><td><input id="setCdpMax" type="number" min="0" max="100" value="${cfg.cdpMaxSessions}" style="width:90px;padding:6px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb"></td></tr>` +
-    `<tr><td>CDP keep-alive default (ms)</td><td><input id="setCdpKeep" type="number" min="0" step="1000" value="${cfg.cdpKeepAliveDefaultMs}" style="width:130px;padding:6px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb"></td></tr>` +
-    `<tr><td>Xray inbound</td><td><label><input type="checkbox" id="setXrayEnabled" ${cfg.xrayEnabled ? "checked" : ""}> aktif</label></td></tr>` +
-    `<tr><td>Xray transport</td><td><select id="setXrayTransport"><option value="ws"${cfg.xrayTransport === "ws" ? " selected" : ""}>ws</option><option value="xhttp"${cfg.xrayTransport === "xhttp" ? " selected" : ""}>xhttp</option></select></td></tr>` +
-    `<tr><td>Block IP privat (Xray)</td><td><label><input type="checkbox" id="setXrayBlock" ${cfg.xrayBlockPrivate ? "checked" : ""}> aktif</label></td></tr>` +
-    `<tr><td>Selfinstall apt (boot berikut)</td><td><input id="setApt" type="text" value="${escAttr(cfg.selfinstallApt)}" style="width:100%;padding:6px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></td></tr>` +
-    `<tr><td>Selfinstall npm (boot berikut)</td><td><input id="setNpm" type="text" value="${escAttr(cfg.selfinstallNpm)}" style="width:100%;padding:6px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></td></tr>` +
-    `<tr><td>Skip selfinstall (boot berikut)</td><td><label><input type="checkbox" id="setSkip" ${cfg.selfinstallSkip ? "checked" : ""}> lewati self-install</label></td></tr>` +
-    `</table>` +
-    `<p><button id="setSave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan Pengaturan</button> <span id="setMsg"></span> · <a href="/logout">Logout</a></p>` +
-    `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a></p></div>` +
+    `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a> · <a href="/logout">Logout</a></p></div>` +
     `<script>(function(){var proxyDirty=false;` +
     `async function refreshProxy(){try{var r=await fetch('/api/proxy/status');var s=await r.json();` +
     `document.getElementById('proxystate').textContent=s.enabled?('AKTIF via '+(s.target||'-')):(s.configured?('Nonaktif (tersimpan: '+(s.target||'-')+')'):'Belum diatur');` +
     `if(!proxyDirty)document.getElementById('proxyEnabled').checked=!!s.enabled;}catch(e){}}` +
-    `var setDirty=false;` +
-    `function setField(id,val){var e=document.getElementById(id);if(e)e.value=val;}` +
-    `function setCheck(id,val){var e=document.getElementById(id);if(e)e.checked=!!val;}` +
-    `async function refreshSettings(){try{var r=await fetch('/api/settings');if(!r.ok)return;var s=(await r.json()).settings;if(!s||setDirty)return;` +
-    `setField('setDesktopMode',s.desktopMode);setField('setCdpMode',s.cdpMode);setField('setCdpMax',s.cdpMaxSessions);setField('setCdpKeep',s.cdpKeepAliveDefaultMs);` +
-    `setCheck('setXrayEnabled',s.xrayEnabled);setField('setXrayTransport',s.xrayTransport);setCheck('setXrayBlock',s.xrayBlockPrivate);` +
-    `setField('setApt',s.selfinstallApt);setField('setNpm',s.selfinstallNpm);setCheck('setSkip',s.selfinstallSkip);}catch(e){}}` +
-    `['setDesktopMode','setCdpMode','setCdpMax','setCdpKeep','setXrayEnabled','setXrayTransport','setXrayBlock','setApt','setNpm','setSkip'].forEach(function(id){var e=document.getElementById(id);if(e){e.addEventListener('change',function(){setDirty=true;});e.addEventListener('input',function(){setDirty=true;});}});` +
-    `document.getElementById('setSave').addEventListener('click',async function(){var msg=document.getElementById('setMsg');msg.textContent='Menyimpan…';` +
-    `var body={desktopMode:document.getElementById('setDesktopMode').value,cdpMode:document.getElementById('setCdpMode').value,cdpMaxSessions:Number(document.getElementById('setCdpMax').value),cdpKeepAliveDefaultMs:Number(document.getElementById('setCdpKeep').value),xrayEnabled:document.getElementById('setXrayEnabled').checked,xrayTransport:document.getElementById('setXrayTransport').value,xrayBlockPrivate:document.getElementById('setXrayBlock').checked,selfinstallApt:document.getElementById('setApt').value,selfinstallNpm:document.getElementById('setNpm').value,selfinstallSkip:document.getElementById('setSkip').checked};` +
-    `try{var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});` +
-    `if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
-    `var s=await r.json().catch(function(){return {};});` +
-    `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
-    `setDirty=false;msg.textContent='Tersimpan & diterapkan.';refreshSettings();f();refreshProxy();}catch(e){msg.textContent='Error: '+e.message;}});` +
     `async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
     `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
     `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
@@ -1551,7 +1461,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `var s=await r.json().catch(function(){return {};});` +
     `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
     `document.getElementById('proxyUri').value='';proxyDirty=false;msg.textContent='Tersimpan & diterapkan.';refreshProxy();}catch(e){msg.textContent='Error: '+e.message;}});` +
-    `f();refreshProxy();refreshSettings();setInterval(function(){f();refreshProxy();refreshSettings();},5000);})();</script>` +
+    `f();refreshProxy();setInterval(function(){f();refreshProxy();},5000);})();</script>` +
     `</body></html>`;
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
@@ -1666,69 +1576,7 @@ registerRoute("GET", "/logout", (req, res) => {
   res.end();
 });
 
-registerRoute("GET", "/api/settings", (_req, res) => {
-  sendJson(res, 200, { settings: effectiveSettings() });
-});
-
-registerRoute("POST", "/api/settings", async (req, res) => {
-  if (!requirePassword(req, res)) return;
-  try {
-    const body = await readJsonBody<Record<string, unknown>>(req);
-    const patch: Partial<GatewaySettings> = {};
-    const takeMode = (key: "desktopMode" | "cdpMode"): void => {
-      const v = body[key];
-      if (v === undefined) return;
-      const m = validModeValue(v);
-      if (!m) throw new Error(`${key} harus auto/1/0`);
-      patch[key] = m;
-    };
-    takeMode("desktopMode");
-    takeMode("cdpMode");
-    const takeNum = (
-      key: "cdpMaxSessions" | "cdpKeepAliveDefaultMs" | "cdpMaxKeepAliveMs",
-      max: number,
-    ): void => {
-      const v = body[key];
-      if (v === undefined) return;
-      const n = Number(v);
-      if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`${key} harus bilangan 0..${max}`);
-      patch[key] = n;
-    };
-    takeNum("cdpMaxSessions", 100);
-    takeNum("cdpKeepAliveDefaultMs", 86400000);
-    takeNum("cdpMaxKeepAliveMs", 86400000);
-    const takeBool = (key: "xrayEnabled" | "xrayBlockPrivate" | "selfinstallSkip"): void => {
-      const v = body[key];
-      if (v === undefined) return;
-      if (typeof v !== "boolean") throw new Error(`${key} harus boolean`);
-      patch[key] = v;
-    };
-    takeBool("xrayEnabled");
-    takeBool("xrayBlockPrivate");
-    takeBool("selfinstallSkip");
-    if (body.xrayTransport !== undefined) {
-      if (body.xrayTransport !== "ws" && body.xrayTransport !== "xhttp") {
-        throw new Error("xrayTransport harus ws/xhttp");
-      }
-      patch.xrayTransport = body.xrayTransport;
-    }
-    const takeStr = (key: "selfinstallApt" | "selfinstallNpm"): void => {
-      const v = body[key];
-      if (v === undefined) return;
-      if (typeof v !== "string" || v.length > 500 || !/^[A-Za-z0-9@.:/_+\-\s]*$/.test(v)) {
-        throw new Error(`${key} berisi karakter yang tidak diizinkan`);
-      }
-      patch[key] = v.trim();
-    };
-    takeStr("selfinstallApt");
-    takeStr("selfinstallNpm");
-    const eff = await applyGatewaySettings(patch);
-    sendJson(res, 200, { settings: eff });
-  } catch (err) {
-    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
+// (Tidak ada endpoint settings: nilai runtime hardcoded di loadGatewaySettings.)
 registerRoute("GET", "/readyz", (_req, res) => {
   checkOpenCode((healthy) => {
     res.writeHead(healthy ? 200 : 503, {
@@ -2006,44 +1854,6 @@ function startXray(): void {
   setTimeout(() => {
     if (xrayRunning) xrayRestartDelayMs = 2000;
   }, 60000).unref();
-}
-
-function stopXray(): void {
-  if (xray) {
-    killChild(xray, "SIGTERM");
-    xray = undefined;
-  }
-  xrayRunning = false;
-}
-
-async function applyGatewaySettings(patch: Partial<GatewaySettings>): Promise<GatewaySettings> {
-  const prev = { ...gatewaySettings };
-  Object.assign(gatewaySettings, patch);
-  saveGatewaySettings();
-  desktopMode = gatewaySettings.desktopMode;
-  xfceEnabled = desktopMode !== "0";
-  if (!xfceEnabled && xfceRunning) {
-    killChild(xfce, "SIGTERM");
-    xfceRunning = false;
-  }
-  cdpMode = gatewaySettings.cdpMode;
-  cdpEnabled = cdpMode !== "0";
-  cdpMaxSessions = gatewaySettings.cdpMaxSessions;
-  cdpKeepAliveDefaultMs = gatewaySettings.cdpKeepAliveDefaultMs;
-  cdpMaxKeepAliveMs = gatewaySettings.cdpMaxKeepAliveMs;
-  xrayEnabled = gatewaySettings.xrayEnabled;
-  xrayTransport = gatewaySettings.xrayTransport;
-  xrayBlockPrivate = gatewaySettings.xrayBlockPrivate;
-  if (xrayEnabled && !prev.xrayEnabled) {
-    startXray();
-  } else if (!xrayEnabled && prev.xrayEnabled) {
-    stopXray();
-  } else if (xrayEnabled && (prev.xrayTransport !== xrayTransport || prev.xrayBlockPrivate !== xrayBlockPrivate)) {
-    stopXray();
-    startXray();
-  }
-  console.log(`SETTINGS: diterapkan desktop=${desktopMode} cdp=${cdpMode} xray=${xrayEnabled}/${xrayTransport} blockPrivate=${xrayBlockPrivate}`);
-  return effectiveSettings();
 }
 
 function main(): void {

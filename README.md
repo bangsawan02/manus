@@ -83,8 +83,7 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
-| `VLESS_PROXY_URI` | — | URI VLESS eksternal untuk proxy keluar OpenCode (fallback bila `data/proxy/config.json` belum ada) |
-| `VLESS_PROXY_ENABLED` | `true` bila URI dari env | On/off awal proxy keluar; sesudahnya dikontrol toggle di homepage `/` |
+| `VLESS_PROXY_URI/ENABLED/PORT` | — | Tidak lagi dipakai (nilai proxy keluar hardcoded di kode); URI diatur dari homepage `/` dan tersimpan di `data/proxy/config.json` |
 | `SELFINSTALL_CDP` | `auto` | Mode install engine CDP (Moli): `1`=boot, `auto`=malas saat `/cdp` pertama, `0`=nonaktif |
 | `CDP_MAX_SESSIONS` | `4` | Batas sesi CDP paralel (`0` = tanpa batas) |
 | `CDP_KEEP_ALIVE_MS` | `0` | Keep-alive default sesi CDP bila client tidak mengirim `?keep_alive=` |
@@ -216,7 +215,6 @@ Rute bawaan di `server.ts`:
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
 | GET/POST | `/login` | Login gate (form password → cookie session 7 hari) |
 | GET | `/logout` | Keluar (hapus cookie session) |
-| GET/POST | `/api/settings` | Baca/ubah pengaturan runtime di `data/settings.json` (menang atas env) — **wajib login** |
 | GET | `/cdp/` | Halaman status CDP (engine Moli) + snippet koneksi |
 | GET | `/cdp/health` | Status CDP JSON (ready/provisioning/error, sesi aktif) |
 | GET | `/cdp/api` | Info endpoint CDP JSON |
