@@ -84,6 +84,8 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
 | `XRAY_UUID` | *(generate ke `data/xray/uuid` bila kosong)* | UUID VLESS inbound (secret) — set di env publish agar stabil antar cold restart |
 | `VLESS_PROXY_URI/ENABLED/PORT` | — | Tidak lagi dipakai (nilai proxy keluar hardcoded di kode); URI diatur dari homepage `/` dan tersimpan di `data/proxy/config.json` |
+| `GH_TOKEN` | *(wajib untuk backup/restore)* | Token GitHub untuk backup/restore DB OpenCode (sudah diset di env platform) |
+| `BACKUP_REPO/BRANCH/PATH` | `bangsawan02/manus` / `backup` / `backups/opencode.db.gz` | Target backup DB di GitHub (opsional, default hardcoded) |
 | `SELFINSTALL_CDP` | `auto` | Mode install engine CDP (Moli): `1`=boot, `auto`=malas saat `/cdp` pertama, `0`=nonaktif |
 | `CDP_MAX_SESSIONS` | `4` | Batas sesi CDP paralel (`0` = tanpa batas) |
 | `CDP_KEEP_ALIVE_MS` | `0` | Keep-alive default sesi CDP bila client tidak mengirim `?keep_alive=` |
@@ -215,6 +217,9 @@ Rute bawaan di `server.ts`:
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
 | GET | `/api/nvidia/status` | Status koneksi NVIDIA NIM (token ter-masking) |
 | POST | `/api/nvidia/config` | Simpan token NVIDIA + model (restart OpenCode) — **wajib Basic Auth** |
+| GET | `/api/db/backup/status` | Status backup DB (repo/branch/path + backup terakhir) |
+| POST | `/api/db/backup` | Snapshot DB OpenCode (gzip) ke GitHub via `GH_TOKEN` — **wajib Basic Auth** |
+| POST | `/api/db/restore` | Restore DB dari GitHub (DB lama disimpan dulu) — **wajib Basic Auth** |
 | GET/POST | `/login` | Login gate (form password → cookie session 7 hari) |
 | GET | `/logout` | Keluar (hapus cookie session) |
 | GET | `/cdp/` | Halaman status CDP (engine Moli) + snippet koneksi |

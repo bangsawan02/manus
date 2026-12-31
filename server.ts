@@ -19,8 +19,10 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as net from "node:net";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import { spawn, type ChildProcess } from "node:child_process";
 import httpProxy from "http-proxy";
 
@@ -105,7 +107,7 @@ function loadGatewaySettings(): GatewaySettings {
     xrayEnabled: true,
     xrayTransport: "ws",
     xrayBlockPrivate: true,
-    selfinstallApt: "sudo procps git",
+    selfinstallApt: "sudo procps git sqlite3",
     selfinstallNpm: "",
     selfinstallSkip: false,
   };
@@ -1080,6 +1082,243 @@ function removeOpencodeNvidiaConfig(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Backup/restore database OpenCode ke GitHub (repo ini, branch backup)
+// Token dari env GH_TOKEN yang sudah diset di platform publish. Snapshot
+// diambil konsisten via `sqlite3 .backup` (fallback: checkpoint node:sqlite
+// lalu copy file; terakhir file-copy apa adanya dengan warning). Restore
+// mengganti file DB saat OpenCode berhenti, salinan lokal sebelum restore
+// disimpan di data/backups/pre-restore-<ts>/.
+// ---------------------------------------------------------------------------
+
+const backupDir = path.join(dataHome, "backups");
+const backupRecordPath = path.join(backupDir, "last-backup.json");
+fs.mkdirSync(backupDir, { recursive: true });
+const BACKUP_REPO = (process.env.BACKUP_REPO || "bangsawan02/manus").trim() || "bangsawan02/manus";
+const BACKUP_BRANCH = (process.env.BACKUP_BRANCH || "backup").trim() || "backup";
+const BACKUP_PATH =
+  (process.env.BACKUP_PATH || "backups/opencode.db.gz").trim().replace(/^\//, "") || "backups/opencode.db.gz";
+
+let dbOpInFlight = false;
+
+function dbBackupStatus(): Record<string, unknown> {
+  let last: unknown = null;
+  try {
+    last = JSON.parse(fs.readFileSync(backupRecordPath, "utf8")) as unknown;
+  } catch {
+    last = null;
+  }
+  return {
+    ghTokenConfigured: !!(process.env.GH_TOKEN || "").trim(),
+    repo: BACKUP_REPO,
+    branch: BACKUP_BRANCH,
+    path: BACKUP_PATH,
+    dbExists: fs.existsSync(dbPath),
+    lastBackup: last,
+  };
+}
+
+function dbErr(message: string, status: number): Error & { dbStatus: number } {
+  return Object.assign(new Error(message), { dbStatus: status });
+}
+
+function ghRequest(
+  method: string,
+  apiPath: string,
+  body?: unknown,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const token = (process.env.GH_TOKEN || "").trim();
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const req = https.request(
+      {
+        hostname: "api.github.com",
+        path: apiPath,
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "opencweb-gateway",
+          ...(data ? { "Content-Type": "application/json", "Content-Length": String(data.length) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.once("end", () => {
+          let json: Record<string, unknown> = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+          } catch {
+            json = {};
+          }
+          resolve({ status: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.once("error", reject);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+async function ensureBackupBranch(): Promise<void> {
+  const ref = await ghRequest("GET", `/repos/${BACKUP_REPO}/git/ref/heads/${BACKUP_BRANCH}`);
+  if (ref.status === 200) return;
+  if (ref.status !== 404) {
+    throw dbErr(`GitHub GET ref branch backup HTTP ${ref.status}: ${String(ref.json.message || "").slice(0, 200)}`, 502);
+  }
+  const mainRef = await ghRequest("GET", `/repos/${BACKUP_REPO}/git/ref/heads/main`);
+  if (mainRef.status !== 200) {
+    throw dbErr(`GitHub GET ref main HTTP ${mainRef.status}: ${String(mainRef.json.message || "").slice(0, 200)}`, 502);
+  }
+  const sha = (mainRef.json.object as Record<string, unknown> | undefined)?.sha;
+  if (typeof sha !== "string" || !sha) throw dbErr("sha branch main tidak ditemukan di GitHub", 502);
+  const created = await ghRequest("POST", `/repos/${BACKUP_REPO}/git/refs`, {
+    ref: `refs/heads/${BACKUP_BRANCH}`,
+    sha,
+  });
+  if (created.status !== 200 && created.status !== 201) {
+    throw dbErr(`GitHub buat branch backup HTTP ${created.status}: ${String(created.json.message || "").slice(0, 200)}`, 502);
+  }
+}
+
+async function snapshotDb(destPath: string): Promise<{ method: string; warning?: string }> {
+  const viaCli = await new Promise<boolean>((resolve) => {
+    const child = spawn("sqlite3", [dbPath, `.backup '${destPath}'`], { stdio: ["ignore", "ignore", "pipe"] });
+    child.once("error", () => resolve(false));
+    child.once("exit", (code) => resolve(code === 0 && fs.existsSync(destPath) && fs.statSync(destPath).size > 0));
+  });
+  if (viaCli) return { method: "sqlite3" };
+  try {
+    // @ts-ignore -- node:sqlite eksperimental; types boleh tidak ada di @types/node versi ini
+    const sqliteMod = (await import("node:sqlite")) as unknown as {
+      DatabaseSync?: new (p: string) => { exec: (sql: string) => void; close: () => void };
+    };
+    if (sqliteMod?.DatabaseSync) {
+      const db = new sqliteMod.DatabaseSync(dbPath);
+      try {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        db.close();
+      }
+      fs.copyFileSync(dbPath, destPath);
+      return { method: "node-sqlite-checkpoint" };
+    }
+  } catch {
+    // lanjut fallback file-copy
+  }
+  fs.copyFileSync(dbPath, destPath);
+  return {
+    method: "file-copy",
+    warning: "sqlite3 CLI dan node:sqlite tidak tersedia; snapshot file-copy .db saja (transaksi di WAL terakhir mungkin hilang)",
+  };
+}
+
+async function backupDb(): Promise<Record<string, unknown>> {
+  if (!(process.env.GH_TOKEN || "").trim()) {
+    throw dbErr("GH_TOKEN belum diset di env platform", 503);
+  }
+  if (!fs.existsSync(dbPath)) {
+    throw dbErr(`DB tidak ditemukan di ${dbPath}`, 503);
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const tmpDb = path.join(backupDir, `snapshot-${stamp}.db`);
+  const snap = await snapshotDb(tmpDb);
+  const raw = fs.readFileSync(tmpDb);
+  try {
+    fs.rmSync(tmpDb, { force: true });
+  } catch {
+    // abaikan
+  }
+  const gz = zlib.gzipSync(raw);
+  await ensureBackupBranch();
+  const apiPath = `/repos/${BACKUP_REPO}/contents/${BACKUP_PATH}`;
+  let sha: string | undefined;
+  const existing = await ghRequest("GET", `${apiPath}?ref=${encodeURIComponent(BACKUP_BRANCH)}`);
+  if (existing.status === 200) {
+    sha = typeof existing.json.sha === "string" ? existing.json.sha : undefined;
+  } else if (existing.status !== 404) {
+    throw dbErr(`GitHub GET konten backup HTTP ${existing.status}: ${String(existing.json.message || "").slice(0, 200)}`, 502);
+  }
+  const put = await ghRequest("PUT", apiPath, {
+    message: `backup opencode db ${new Date().toISOString()}`,
+    content: gz.toString("base64"),
+    branch: BACKUP_BRANCH,
+    ...(sha ? { sha } : {}),
+  });
+  if (put.status !== 200 && put.status !== 201) {
+    throw dbErr(`GitHub PUT konten backup HTTP ${put.status}: ${String(put.json.message || "").slice(0, 300)}`, 502);
+  }
+  const rec: Record<string, unknown> = {
+    at: new Date().toISOString(),
+    repo: BACKUP_REPO,
+    branch: BACKUP_BRANCH,
+    path: BACKUP_PATH,
+    sizeBytes: raw.length,
+    gzBytes: gz.length,
+    method: snap.method,
+    ...(snap.warning ? { warning: snap.warning } : {}),
+    commitSha: ((put.json.commit as Record<string, unknown> | undefined)?.sha as string | undefined) || null,
+  };
+  fs.writeFileSync(backupRecordPath, JSON.stringify(rec, null, 2) + "\n", { mode: 0o600 });
+  return rec;
+}
+
+async function restoreDb(): Promise<Record<string, unknown>> {
+  if (!(process.env.GH_TOKEN || "").trim()) {
+    throw dbErr("GH_TOKEN belum diset di env platform", 503);
+  }
+  const res = await ghRequest(
+    "GET",
+    `/repos/${BACKUP_REPO}/contents/${BACKUP_PATH}?ref=${encodeURIComponent(BACKUP_BRANCH)}`,
+  );
+  if (res.status === 404) {
+    throw dbErr(`Backup belum ada di ${BACKUP_REPO}@${BACKUP_BRANCH}:${BACKUP_PATH}`, 404);
+  }
+  if (res.status !== 200) {
+    throw dbErr(`GitHub GET konten backup HTTP ${res.status}: ${String(res.json.message || "").slice(0, 200)}`, 502);
+  }
+  const b64 = String(res.json.content || "").replace(/\n/g, "");
+  let raw: Buffer;
+  try {
+    raw = zlib.gunzipSync(Buffer.from(b64, "base64"));
+  } catch {
+    throw dbErr("Isi backup rusak (gunzip gagal)", 502);
+  }
+  if (raw.length < 16 || !raw.subarray(0, 16).toString("utf8").startsWith("SQLite format 3")) {
+    throw dbErr("Isi backup bukan database SQLite yang valid", 502);
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const preDir = path.join(backupDir, `pre-restore-${stamp}`);
+  fs.mkdirSync(preDir, { recursive: true });
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const src = dbPath + suffix;
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(preDir, path.basename(src)));
+  }
+  await stopOpencode();
+  const tmpPath = path.join(backupDir, `restore-${stamp}.db`);
+  fs.writeFileSync(tmpPath, raw, { mode: 0o600 });
+  fs.renameSync(tmpPath, dbPath);
+  fs.rmSync(`${dbPath}-wal`, { force: true });
+  fs.rmSync(`${dbPath}-shm`, { force: true });
+  startOpencode();
+  return {
+    restoredAt: new Date().toISOString(),
+    sizeBytes: raw.length,
+    preRestoreDir: preDir,
+    repo: BACKUP_REPO,
+    branch: BACKUP_BRANCH,
+    path: BACKUP_PATH,
+  };
+}
+
+function dbOpErrorStatus(err: unknown): number {
+  const s = (err as { dbStatus?: unknown }).dbStatus;
+  return typeof s === "number" && s >= 400 && s < 600 ? s : 502;
+}
+
+// ---------------------------------------------------------------------------
 // CDP (Chrome DevTools Protocol) di /cdp — mesinnya Moli single-binary
 // (lexmount/moli, kompatibel CDP seperti Chromium), diinstall runtime
 // oleh scripts/install-cdp.sh (self-install saja, tidak di-bake ke image).
@@ -1314,7 +1553,7 @@ function xfceStatus(): Record<string, unknown> {
  * di /tmp/.opencweb-selfinstalled-<sig> (env kosong = default shell `:—`).
  */
 function selfInstallStatus(): Record<string, unknown> {
-  const apt = process.env.SELFINSTALL_APT || "sudo procps git";
+  const apt = process.env.SELFINSTALL_APT || "sudo procps git sqlite3";
   const npm = process.env.SELFINSTALL_NPM || "";
   const desktopRaw = process.env.SELFINSTALL_DESKTOP || "auto";
   const sig = crypto
@@ -1626,6 +1865,13 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
   const nvText = nv.configured ? `Terhubung (${nv.maskedKey}) · model ${nv.model}` : "Belum terhubung";
   const escAttr = (s: string): string =>
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const dbst = dbBackupStatus() as {
+    ghTokenConfigured: boolean;
+    lastBackup: { at?: string; sizeBytes?: number; method?: string } | null;
+  };
+  const dbText = dbst.lastBackup?.at
+    ? `Terakhir ${dbst.lastBackup.at} · ${(Number(dbst.lastBackup.sizeBytes || 0) / 1024).toFixed(0)} KB · ${dbst.lastBackup.method || "?"}`
+    : `Belum pernah backup${dbst.ghTokenConfigured ? "" : " · GH_TOKEN belum diset"}`;
   const html =
     `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -1653,6 +1899,10 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<p><input id="nvModel" type="text" value="${escAttr(nv.model)}" placeholder="meta/llama-3.3-70b-instruct" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
     `<p><label><input type="checkbox" id="nvDefault" checked> Jadikan model default OpenCode</label></p>` +
     `<p><button id="nvSave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan &amp; Terapkan</button> <button id="nvClear" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Putuskan</button> <span id="nvMsg"></span></p>` +
+    `<h3 style="margin:18px 0 6px;font-size:15px">Database OpenCode</h3>` +
+    `<table><tr><td>Backup terakhir</td><td id="dbstate">${dbText}</td></tr></table>` +
+    `<p><button id="dbBackupBtn" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Backup Sekarang</button> <button id="dbRestoreBtn" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Restore dari GitHub</button> <span id="dbMsg"></span></p>` +
+    `<p style="font-size:12px">Backup = snapshot DB (gzip) ke branch backup di repo GitHub via GH_TOKEN platform. Restore menimpa DB saat ini (salinan lama disimpan dulu di data/backups/pre-restore-…).</p>` +
     `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a> · <a href="/logout">Logout</a></p></div>` +
     `<script>(function(){var proxyDirty=false;` +
     `async function refreshProxy(){try{var r=await fetch('/api/proxy/status');var s=await r.json();` +
@@ -1676,6 +1926,19 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `var s=await r.json().catch(function(){return {};});` +
     `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
     `nvDirty=false;msg.textContent='Diputuskan.';refreshNvidia();}catch(e){msg.textContent='Error: '+e.message;}});` +
+    `var dbDirty=false;` +
+    `async function refreshDb(){try{var r=await fetch('/api/db/backup/status');if(!r.ok)return;var s=await r.json();` +
+    `var el=document.getElementById('dbstate');if(el)el.textContent=s.lastBackup&&s.lastBackup.at?('Terakhir '+s.lastBackup.at+' · '+Math.round((s.lastBackup.sizeBytes||0)/1024)+' KB · '+(s.lastBackup.method||'?')):('Belum pernah backup'+(s.ghTokenConfigured?'':' · GH_TOKEN belum diset'));}catch(e){}}` +
+    `document.getElementById('dbBackupBtn').addEventListener('click',async function(){var msg=document.getElementById('dbMsg');msg.textContent='Membackup…';` +
+    `try{var r=await fetch('/api/db/backup',{method:'POST'});if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
+    `var s=await r.json().catch(function(){return {};});if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
+    `msg.textContent='Backup tersimpan.';refreshDb();}catch(e){msg.textContent='Error: '+e.message;}});` +
+    `document.getElementById('dbRestoreBtn').addEventListener('click',async function(){var msg=document.getElementById('dbMsg');` +
+    `if(!confirm('Timpa database OpenCode saat ini dengan backup dari GitHub? Salinan saat ini disimpan dulu di data/backups/pre-restore-…'))return;` +
+    `msg.textContent='Merestore…';` +
+    `try{var r=await fetch('/api/db/restore',{method:'POST'});if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
+    `var s=await r.json().catch(function(){return {};});if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
+    `msg.textContent='Restore selesai.';refreshDb();}catch(e){msg.textContent='Error: '+e.message;}});` +
     `async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
     `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
     `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
@@ -1692,7 +1955,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `var s=await r.json().catch(function(){return {};});` +
     `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
     `document.getElementById('proxyUri').value='';proxyDirty=false;msg.textContent='Tersimpan & diterapkan.';refreshProxy();}catch(e){msg.textContent='Error: '+e.message;}});` +
-    `f();refreshProxy();refreshNvidia();setInterval(function(){f();refreshProxy();refreshNvidia();},5000);})();</script>` +
+    `f();refreshProxy();refreshNvidia();refreshDb();setInterval(function(){f();refreshProxy();refreshNvidia();refreshDb();},5000);})();</script>` +
     `</body></html>`;
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
@@ -1811,6 +2074,44 @@ registerRoute("GET", "/logout", (req, res) => {
 });
 
 // (Tidak ada endpoint settings: nilai runtime hardcoded di loadGatewaySettings.)
+registerRoute("GET", "/api/db/backup/status", (_req, res) => {
+  sendJson(res, 200, dbBackupStatus());
+});
+
+registerRoute("POST", "/api/db/backup", async (req, res) => {
+  if (!requirePassword(req, res)) return;
+  if (dbOpInFlight) {
+    sendJson(res, 409, { error: "operasi database lain sedang berjalan" });
+    return;
+  }
+  dbOpInFlight = true;
+  try {
+    const rec = await backupDb();
+    sendJson(res, 200, { ok: true, ...rec });
+  } catch (err) {
+    sendJson(res, dbOpErrorStatus(err), { error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    dbOpInFlight = false;
+  }
+});
+
+registerRoute("POST", "/api/db/restore", async (req, res) => {
+  if (!requirePassword(req, res)) return;
+  if (dbOpInFlight) {
+    sendJson(res, 409, { error: "operasi database lain sedang berjalan" });
+    return;
+  }
+  dbOpInFlight = true;
+  try {
+    const out = await restoreDb();
+    sendJson(res, 200, { ok: true, ...out });
+  } catch (err) {
+    sendJson(res, dbOpErrorStatus(err), { error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    dbOpInFlight = false;
+  }
+});
+
 registerRoute("GET", "/readyz", (_req, res) => {
   checkOpenCode((healthy) => {
     res.writeHead(healthy ? 200 : 503, {
@@ -2083,6 +2384,52 @@ function restartOpencodeOnce(): Promise<void> {
 }
 
 let applyProxyRunning: Promise<void> | null = null;
+
+function stopOpencode(): Promise<void> {
+  if (opencodeRestartPromise) return opencodeRestartPromise.then(() => stopOpencode());
+  return new Promise((resolve) => {
+    if (!opencode || opencode.exitCode !== null) {
+      resolve();
+      return;
+    }
+    opencodeRestarting = true;
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      opencodeRestarting = false;
+      resolve();
+    };
+    opencode.once("exit", finish);
+    try {
+      opencode.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    setTimeout(() => {
+      if (done) return;
+      try {
+        opencode?.kill("SIGKILL");
+      } catch {
+        // biarkan finish dari handler exit / recheck
+      }
+      let tries = 0;
+      const recheck = setInterval(() => {
+        tries++;
+        if (done) {
+          clearInterval(recheck);
+          return;
+        }
+        if (!opencode || opencode.exitCode !== null || tries >= 20) {
+          clearInterval(recheck);
+          finish();
+        }
+      }, 500);
+      recheck.unref?.();
+    }, 5000).unref();
+  });
+}
 
 async function applyProxyState(): Promise<void> {
   if (applyProxyRunning) return applyProxyRunning;
@@ -2634,6 +2981,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus, nvidiaStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus, nvidiaStatus, dbBackupStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

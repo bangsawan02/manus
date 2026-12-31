@@ -17,7 +17,7 @@
 #   kegagalan terlihat di log dan marker TIDAK ditulis (dicoba lagi boot
 #   berikutnya), tetapi entrypoint menangkapnya dengan `|| echo`.
 # - Daftar paket bisa dioverride dari env tanpa rebuild:
-#     SELFINSTALL_APT  (default "sudo procps git")
+#     SELFINSTALL_APT  (default "sudo procps git sqlite3")
 #     SELFINSTALL_NPM  (default kosong; contoh "some-cli@1.2.3")
 #     SELFINSTALL_SKIP=1 untuk melewati sepenuhnya.
 # - Dependency utama aplikasi (@opencode/cli, http-proxy) TIDAK diinstall
@@ -45,7 +45,7 @@ log() {
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
-APT_PACKAGES="${SELFINSTALL_APT:-sudo procps git}"
+APT_PACKAGES="${SELFINSTALL_APT:-sudo procps git sqlite3}"
 NPM_PACKAGES="${SELFINSTALL_NPM:-}"
 NPM_PREFIX_DIR="${SELFINSTALL_NPM_PREFIX:-/workspace/selfinstall}"
 

@@ -53,7 +53,7 @@ COPY package.json package-lock.json ./
 # ca-certificates + curl sudah ada dari stage nodebase; di sini hanya unzip
 # (dipakai melepas arsip Xray di bawah).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends unzip \
+    && apt-get install -y --no-install-recommends sqlite3 unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Dependencies produksi + hasil compile disalin dari stage build.
