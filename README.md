@@ -82,7 +82,7 @@ Folder `data/` dibuat otomatis; kalau `data/opencode/opencode.db` sudah ada
 | `XRAY_PORT` / `XRAY_WS_PATH` | `10000` / `/xray` | Listen internal + path transport Xray |
 | `XRAY_TRANSPORT` | `ws` | Transport: `ws` (default) atau `xhttp` |
 | `XRAY_BLOCK_PRIVATE` | `true` | Blokir outbound Xray ke IP privat/loopback/link-local |
-| `XRAY_UUID` | *(generate ke `data/xray/uuid`)* | UUID VLESS (secret!) |
+| `XRAY_UUID` | *(generate ke `data/xray/uuid` bila kosong)* | UUID VLESS inbound (secret) — set di env publish agar stabil antar cold restart |
 | `VLESS_PROXY_URI/ENABLED/PORT` | — | Tidak lagi dipakai (nilai proxy keluar hardcoded di kode); URI diatur dari homepage `/` dan tersimpan di `data/proxy/config.json` |
 | `SELFINSTALL_CDP` | `auto` | Mode install engine CDP (Moli): `1`=boot, `auto`=malas saat `/cdp` pertama, `0`=nonaktif |
 | `CDP_MAX_SESSIONS` | `4` | Batas sesi CDP paralel (`0` = tanpa batas) |

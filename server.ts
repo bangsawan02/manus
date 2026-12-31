@@ -601,6 +601,8 @@ function requirePassword(
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function xrayUuid(): string {
+  const fromEnv = (process.env.XRAY_UUID || "").trim();
+  if (UUID_RE.test(fromEnv)) return fromEnv.toLowerCase();
   try {
     const saved = fs.readFileSync(xrayUuidFile, "utf8").trim().toLowerCase();
     if (UUID_RE.test(saved)) return saved;
@@ -690,7 +692,7 @@ function xrayStatus(): Record<string, unknown> {
     wsPath: xrayWsPath,
     binary: xrayBinary(),
     binaryExists: fs.existsSync(xrayBinary()),
-    uuidConfigured: fs.existsSync(xrayUuidFile),
+    uuidConfigured: fs.existsSync(xrayUuidFile) || UUID_RE.test(process.env.XRAY_UUID || ""),
     configPath: xrayConfigPath,
   };
 }
