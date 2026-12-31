@@ -971,6 +971,115 @@ function stopProxySidecar(): void {
 }
 
 // ---------------------------------------------------------------------------
+// NVIDIA NIM untuk OpenCode (token diisi dari homepage, bukan env publish)
+// Token disimpan di data/nvidia/config.json (0600). Gateway menulis
+// provider "nvidia" ke config OpenCode (merge — isi config lain tidak
+// disentuh) dan menyuntikkan NVIDIA_API_KEY ke env proses OpenCode saat
+// restart. Token sendiri tidak pernah keluar lewat status (hanya prefix
+// ter-masking). Fallback env NVIDIA_API_KEY tetap dihormati bila file
+// config belum ada.
+// ---------------------------------------------------------------------------
+
+const nvidiaDir = path.join(dataHome, "nvidia");
+const nvidiaConfigPath = path.join(nvidiaDir, "config.json");
+const opencodeConfigPath = path.join(configHome, "opencode", "opencode.json");
+fs.mkdirSync(nvidiaDir, { recursive: true });
+
+interface NvidiaState {
+  apiKey: string;
+  model: string;
+}
+
+const DEFAULT_NVIDIA_MODEL = "meta/llama-3.3-70b-instruct";
+
+function loadNvidiaState(): NvidiaState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(nvidiaConfigPath, "utf8")) as Record<string, unknown>;
+    return {
+      apiKey: typeof raw.apiKey === "string" ? raw.apiKey : "",
+      model: typeof raw.model === "string" && raw.model ? raw.model : DEFAULT_NVIDIA_MODEL,
+    };
+  } catch {
+    return { apiKey: "", model: DEFAULT_NVIDIA_MODEL };
+  }
+}
+
+let nvidiaState: NvidiaState = loadNvidiaState();
+
+function effectiveNvidiaApiKey(): string {
+  return nvidiaState.apiKey || (process.env.NVIDIA_API_KEY || "").trim();
+}
+
+function saveNvidiaState(): void {
+  fs.writeFileSync(nvidiaConfigPath, JSON.stringify(nvidiaState, null, 2) + "\n", { mode: 0o600 });
+}
+
+function maskedNvidiaKey(): string | null {
+  const k = effectiveNvidiaApiKey();
+  if (!k) return null;
+  return k.length > 10 ? `${k.slice(0, 6)}…${k.slice(-4)}` : "••••";
+}
+
+function nvidiaStatus(): Record<string, unknown> {
+  return {
+    configured: !!effectiveNvidiaApiKey(),
+    maskedKey: maskedNvidiaKey(),
+    model: nvidiaState.model,
+    baseURL: "https://integrate.api.nvidia.com/v1",
+  };
+}
+
+function writeOpencodeNvidiaConfig(setDefaultModel: boolean): void {
+  if (!effectiveNvidiaApiKey()) return;
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(opencodeConfigPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    cfg = {};
+  }
+  const provider =
+    typeof cfg.provider === "object" && cfg.provider !== null && !Array.isArray(cfg.provider)
+      ? (cfg.provider as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+  const existingNvidia = provider.nvidia as Record<string, unknown> | undefined;
+  const existingModels =
+    typeof existingNvidia?.models === "object" && existingNvidia?.models !== null && !Array.isArray(existingNvidia.models)
+      ? (existingNvidia.models as Record<string, unknown>)
+      : {};
+  provider.nvidia = {
+    npm: "@ai-sdk/openai-compatible",
+    name: "NVIDIA NIM",
+    options: {
+      baseURL: "https://integrate.api.nvidia.com/v1",
+      apiKey: "{env:NVIDIA_API_KEY}",
+    },
+    models: {
+      ...existingModels,
+      [nvidiaState.model]: { name: nvidiaState.model },
+    },
+  };
+  cfg.provider = provider;
+  if (setDefaultModel) cfg.model = `nvidia/${nvidiaState.model}`;
+  fs.mkdirSync(path.dirname(opencodeConfigPath), { recursive: true });
+  fs.writeFileSync(opencodeConfigPath, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+}
+
+function removeOpencodeNvidiaConfig(): void {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(opencodeConfigPath, "utf8")) as Record<string, unknown>;
+    const provider = cfg.provider as Record<string, unknown> | undefined;
+    if (provider && typeof provider === "object") {
+      delete provider.nvidia;
+      if (Object.keys(provider).length === 0) delete cfg.provider;
+    }
+    if (typeof cfg.model === "string" && cfg.model.startsWith("nvidia/")) delete cfg.model;
+    fs.writeFileSync(opencodeConfigPath, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // belum ada config file: tidak ada yang perlu dibersihkan
+  }
+}
+
+// ---------------------------------------------------------------------------
 // CDP (Chrome DevTools Protocol) di /cdp — mesinnya Moli single-binary
 // (lexmount/moli, kompatibel CDP seperti Chromium), diinstall runtime
 // oleh scripts/install-cdp.sh (self-install saja, tidak di-bake ke image).
@@ -1434,6 +1543,44 @@ registerRoute("POST", "/api/proxy/config", async (req, res) => {
   }
 });
 
+registerRoute("GET", "/api/nvidia/status", (_req, res) => {
+  sendJson(res, 200, nvidiaStatus());
+});
+
+// Simpan token NVIDIA NIM (+ pilihan model) dari homepage. Wajib Basic
+// Auth. Menerapkan = tulis provider "nvidia" ke config OpenCode +
+// restart upstream agar NVIDIA_API_KEY terbaca proses OpenCode.
+registerRoute("POST", "/api/nvidia/config", async (req, res) => {
+  if (!requirePassword(req, res)) return;
+  try {
+    const body = await readJsonBody<Record<string, unknown>>(req);
+    if (body.clear === true) {
+      nvidiaState = { apiKey: "", model: DEFAULT_NVIDIA_MODEL };
+      saveNvidiaState();
+      removeOpencodeNvidiaConfig();
+      await restartOpencode();
+      sendJson(res, 200, nvidiaStatus());
+      return;
+    }
+    if (typeof body.apiKey === "string" && body.apiKey.trim() !== "") {
+      const key = body.apiKey.trim();
+      if (key.length < 10 || /\s/.test(key)) throw new Error("apiKey tidak valid (terlalu pendek atau mengandung spasi)");
+      nvidiaState.apiKey = key;
+    }
+    if (typeof body.model === "string" && body.model.trim() !== "") {
+      const model = body.model.trim();
+      if (model.length > 120 || !/^[\w./-]+$/.test(model)) throw new Error("model tidak valid");
+      nvidiaState.model = model;
+    }
+    saveNvidiaState();
+    writeOpencodeNvidiaConfig(body.setDefault === true);
+    await restartOpencode();
+    sendJson(res, 200, nvidiaStatus());
+  } catch (err) {
+    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
   const st = selfInstallStatus() as {
     ready: boolean;
@@ -1475,6 +1622,10 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     : px.configured
       ? `Nonaktif (tersimpan: ${px.target || "-"})`
       : "Belum diatur";
+  const nv = nvidiaStatus() as { configured: boolean; maskedKey: string | null; model: string };
+  const nvText = nv.configured ? `Terhubung (${nv.maskedKey}) · model ${nv.model}` : "Belum terhubung";
+  const escAttr = (s: string): string =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const html =
     `<!doctype html><html lang="id"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -1496,11 +1647,35 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `<p><input id="proxyUri" type="password" autocomplete="off" placeholder="vless://... (kosongkan = tetap pakai yang tersimpan)" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
     `<p><button id="proxySave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan &amp; Terapkan</button> <span id="proxyMsg"></span></p>` +
     `<p style="font-size:12px">Menyimpan URI me-restart OpenCode upstream. Perlu login Basic Auth gateway (user opencode).</p>` +
+    `<h3 style="margin:18px 0 6px;font-size:15px">NVIDIA NIM (OpenCode)</h3>` +
+    `<table><tr><td>Status</td><td id="nvstate">${nvText}</td></tr></table>` +
+    `<p><input id="nvKey" type="password" autocomplete="off" placeholder="Token NVIDIA (nvapi-...) — kosongkan = tetap pakai yang tersimpan" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
+    `<p><input id="nvModel" type="text" value="${escAttr(nv.model)}" placeholder="meta/llama-3.3-70b-instruct" style="width:100%;padding:8px;border-radius:6px;border:1px solid #374151;background:#0b1220;color:#e5e7eb;box-sizing:border-box"></p>` +
+    `<p><label><input type="checkbox" id="nvDefault" checked> Jadikan model default OpenCode</label></p>` +
+    `<p><button id="nvSave" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Simpan &amp; Terapkan</button> <button id="nvClear" style="padding:8px 14px;border-radius:6px;border:1px solid #374151;background:#1f2937;color:#e5e7eb;cursor:pointer">Putuskan</button> <span id="nvMsg"></span></p>` +
     `<p><a href="/oc">OpenCode (/oc)</a> · <a href="/xfce">Desktop (/xfce)</a> · <a href="/logout">Logout</a></p></div>` +
     `<script>(function(){var proxyDirty=false;` +
     `async function refreshProxy(){try{var r=await fetch('/api/proxy/status');var s=await r.json();` +
     `document.getElementById('proxystate').textContent=s.enabled?('AKTIF via '+(s.target||'-')):(s.configured?('Nonaktif (tersimpan: '+(s.target||'-')+')'):'Belum diatur');` +
     `if(!proxyDirty)document.getElementById('proxyEnabled').checked=!!s.enabled;}catch(e){}}` +
+    `var nvDirty=false;` +
+    `async function refreshNvidia(){try{var r=await fetch('/api/nvidia/status');if(!r.ok)return;var s=await r.json();` +
+    `document.getElementById('nvstate').textContent=s.configured?('Terhubung ('+(s.maskedKey||'')+') · model '+s.model):'Belum terhubung';` +
+    `if(!nvDirty){var mi=document.getElementById('nvModel');if(mi&&document.activeElement!==mi)mi.value=s.model;}}catch(e){}}` +
+    `['nvKey','nvModel','nvDefault'].forEach(function(id){var e=document.getElementById(id);if(e){e.addEventListener('input',function(){nvDirty=true;});e.addEventListener('change',function(){nvDirty=true;});}});` +
+    `document.getElementById('nvSave').addEventListener('click',async function(){var msg=document.getElementById('nvMsg');msg.textContent='Menyimpan…';` +
+    `var body={model:document.getElementById('nvModel').value,setDefault:document.getElementById('nvDefault').checked};var k=document.getElementById('nvKey').value.trim();if(k)body.apiKey=k;` +
+    `try{var r=await fetch('/api/nvidia/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});` +
+    `if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
+    `var s=await r.json().catch(function(){return {};});` +
+    `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
+    `document.getElementById('nvKey').value='';nvDirty=false;msg.textContent='Tersimpan & diterapkan (OpenCode restart).';refreshNvidia();}catch(e){msg.textContent='Error: '+e.message;}});` +
+    `document.getElementById('nvClear').addEventListener('click',async function(){var msg=document.getElementById('nvMsg');msg.textContent='Memutuskan…';` +
+    `try{var r=await fetch('/api/nvidia/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clear:true})});` +
+    `if(r.status===401){msg.textContent='401 — login dulu di /login.';return;}` +
+    `var s=await r.json().catch(function(){return {};});` +
+    `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
+    `nvDirty=false;msg.textContent='Diputuskan.';refreshNvidia();}catch(e){msg.textContent='Error: '+e.message;}});` +
     `async function f(){try{var r=await fetch('/api/selfinstall/status');var s=await r.json();` +
     `var b=document.getElementById('badge');b.textContent=s.ready?'READY':(s.installing?'SEDANG DIINSTALL':'BELUM READY');` +
     `b.style.background=s.ready?'#15803d':(s.installing?'#b45309':'#b91c1c');` +
@@ -1517,7 +1692,7 @@ function sendStatusPage(res: http.ServerResponse, headOnly: boolean): void {
     `var s=await r.json().catch(function(){return {};});` +
     `if(!r.ok){msg.textContent='Gagal: '+(s.error||r.status);return;}` +
     `document.getElementById('proxyUri').value='';proxyDirty=false;msg.textContent='Tersimpan & diterapkan.';refreshProxy();}catch(e){msg.textContent='Error: '+e.message;}});` +
-    `f();refreshProxy();setInterval(function(){f();refreshProxy();},5000);})();</script>` +
+    `f();refreshProxy();refreshNvidia();setInterval(function(){f();refreshProxy();refreshNvidia();},5000);})();</script>` +
     `</body></html>`;
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
@@ -1825,6 +2000,8 @@ function opencodeEnv(): NodeJS.ProcessEnv {
     env.NO_PROXY = "127.0.0.1,localhost";
     env.no_proxy = "127.0.0.1,localhost";
   }
+  const nvKey = effectiveNvidiaApiKey();
+  if (nvKey) env.NVIDIA_API_KEY = nvKey;
   return env;
 }
 
@@ -1963,6 +2140,7 @@ function startXray(): void {
 
 function main(): void {
   startProxySidecar();
+  writeOpencodeNvidiaConfig(false);
   startOpencode();
 
   const makeProxy = (target: string, label: string) => {
@@ -2456,6 +2634,6 @@ if (require.main === module) {
   main();
 }
 
-export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus };
+export { routes, dynamicRoutes, dynamicDefs, opencodeBinary, dbPath, xrayStatus, xfceStatus, selfInstallStatus, proxyStatus, cdpStatus, nvidiaStatus };
 // readJsonBody tersedia untuk rute POST baru yang ditambahkan di file ini.
 export { readJsonBody, sendJson };

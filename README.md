@@ -213,6 +213,8 @@ Rute bawaan di `server.ts`:
 | GET | `/api/selfinstall/status` | Status self-install JSON (marker dasar + desktop) |
 | GET | `/api/proxy/status` | Status proxy keluar OpenCode (tanpa URI/secret) |
 | POST | `/api/proxy/config` | Simpan URI VLESS eksternal + on/off proxy keluar OpenCode — **wajib Basic Auth** |
+| GET | `/api/nvidia/status` | Status koneksi NVIDIA NIM (token ter-masking) |
+| POST | `/api/nvidia/config` | Simpan token NVIDIA + model (restart OpenCode) — **wajib Basic Auth** |
 | GET/POST | `/login` | Login gate (form password → cookie session 7 hari) |
 | GET | `/logout` | Keluar (hapus cookie session) |
 | GET | `/cdp/` | Halaman status CDP (engine Moli) + snippet koneksi |
